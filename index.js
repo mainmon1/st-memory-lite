@@ -258,6 +258,21 @@ export function parseModels(json) {
     return arr.map((m) => m?.id).filter((id) => typeof id === 'string' && id).sort();
 }
 
+/* ---------------- 失败冷却 / 积压续跑决策（纯逻辑） ---------------- */
+
+/** 自动总结失败后的冷却时长：冷却期内不再自动重试，手动总结不受限。 */
+export const FAIL_COOLDOWN_MS = 5 * 60 * 1000;
+
+/** 积压续跑只允许在本次总结成功时触发；失败时进度未推进，续跑必然无限重试。 */
+export function shouldContinueBacklog(success, pending, interval) {
+    return success === true && pending >= Math.max(1, Number(interval) || 10);
+}
+
+/** failedAt 为最近一次失败时间戳；冷却期内自动总结直接跳过。 */
+export function isInCooldown(failedAt, now = Date.now(), cooldownMs = FAIL_COOLDOWN_MS) {
+    return Boolean(failedAt) && now - failedAt < cooldownMs;
+}
+
 /* ---------------- ST 宿主接触面 ---------------- */
 
 const getContext = () => { try { return globalThis.SillyTavern?.getContext?.() || null; } catch { return null; } };
@@ -272,6 +287,21 @@ let parsingWorld = false;
 let generatingGuidance = false;
 let warnedNoConfig = false;
 let warnedHistory = false;
+let lastSummaryFailAt = 0;
+let summarizeCtrl = null;
+let parseCtrl = null;
+let guidanceCtrl = null;
+const failToastAt = new Map();
+
+/** 同类失败提示冷却期内只报一次，防刷屏。 */
+function failToast(key, type, msg) {
+    const now = Date.now();
+    if (isInCooldown(failToastAt.get(key), now)) return;
+    failToastAt.set(key, now);
+    toast(type, msg);
+}
+
+const isAbortError = (e, ctrl) => Boolean(ctrl?.signal?.aborted) || e?.name === 'AbortError';
 
 function loadSettings() {
     const ctx = getContext();
@@ -342,6 +372,13 @@ async function apiFetch(path, options = {}) {
     const base = normalizeApiBase(settings.apiBase);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), options.timeout || 120000);
+    // 外部取消信号（面板「停止」按钮）与超时信号合并
+    const external = options.signal;
+    const onExternalAbort = () => ctrl.abort();
+    if (external) {
+        if (external.aborted) ctrl.abort();
+        else external.addEventListener('abort', onExternalAbort, { once: true });
+    }
     try {
         const res = await fetch(base + path, {
             ...options,
@@ -357,12 +394,16 @@ async function apiFetch(path, options = {}) {
         try { json = JSON.parse(text); } catch { /* 非 JSON */ }
         if (!res.ok) throw new Error(`HTTP ${res.status}：${(json?.error?.message || text || '').slice(0, 200)}`);
         return json;
-    } finally { clearTimeout(timer); }
+    } finally {
+        clearTimeout(timer);
+        external?.removeEventListener?.('abort', onExternalAbort);
+    }
 }
 
-async function callModel(prompt, headings, maxTokens = 2500) {
+async function callModel(prompt, headings, maxTokens = 2500, signal) {
     const json = await apiFetch('/chat/completions', {
         method: 'POST',
+        signal,
         body: JSON.stringify({
             model: settings.model.trim(),
             messages: [{ role: 'user', content: prompt }],
@@ -374,11 +415,11 @@ async function callModel(prompt, headings, maxTokens = 2500) {
 }
 
 /** 调模型并轻校验标题，缺失带纠正提示重试一次；仍不合格抛错，调用方保留旧值。 */
-async function callChecked(prompt, headings, label, maxTokens) {
-    let result = await callModel(prompt, headings, maxTokens);
+async function callChecked(prompt, headings, label, maxTokens, signal) {
+    let result = await callModel(prompt, headings, maxTokens, signal);
     if (!validateHeadings(result, headings).ok) {
         result = await callModel(prompt
-            + `\n\n注意：上次输出缺少必需标题。这次必须完整输出全部标题段落：${headings.join(' ')}`, headings, maxTokens);
+            + `\n\n注意：上次输出缺少必需标题。这次必须完整输出全部标题段落：${headings.join(' ')}`, headings, maxTokens, signal);
     }
     const check = validateHeadings(result, headings);
     if (!check.ok) throw new Error(`${label}缺少标题 ${check.missing}，已保留原有内容`);
@@ -438,11 +479,14 @@ async function summarize({ manual = false } = {}) {
     if (!chunk.text) { if (manual) toast('info', '没有新楼层需要总结'); return false; }
 
     summarizing = true;
+    summarizeCtrl = new AbortController();
+    const ctrl = summarizeCtrl;
     renderPanel();
     const chatRef = chat;
     const metaRef = ctx.chatMetadata;
+    let success = false;
     try {
-        const result = await callChecked(buildPrompt(st.archive, chunk.text, st.worldDigest), HEADINGS, '总结结果');
+        const result = await callChecked(buildPrompt(st.archive, chunk.text, st.worldDigest), HEADINGS, '总结结果', undefined, ctrl.signal);
         // 总结期间切了聊天就丢弃，避免写进别的故事
         if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
         st.archive = result;
@@ -456,19 +500,27 @@ async function summarize({ manual = false } = {}) {
         refreshInjection();
         applyHide();
         toast('success', `档案已更新，总结到第 ${chunk.lastIndex + 1} 楼`);
+        success = true;
+        lastSummaryFailAt = 0;
+        failToastAt.delete('summarize');
         // 指导开关开且有提要时顺带刷新指导；失败不阻塞总结，保留旧指导
-        if (st.guidanceEnabled && st.worldDigest.trim()) {
-            await generateGuidance({ quiet: true }).catch(() => { /* generateGuidance 内部已提示 */ });
+        if (st.guidanceEnabled && st.worldDigest.trim() && !ctrl.signal.aborted) {
+            await generateGuidance({ quiet: true, ctrl }).catch(() => { /* generateGuidance 内部已提示 */ });
         }
         return true;
     } catch (e) {
-        toast('error', '总结失败，进度未推进，下次会自动重试：' + (e?.message || e));
+        // 失败/取消都进入冷却：绝不自动续跑，冷却期内自动总结跳过，手动不受限
+        lastSummaryFailAt = Date.now();
+        if (isAbortError(e, ctrl)) toast('info', '总结已取消，档案和进度未改动');
+        else failToast('summarize', 'error', '总结失败，进度未推进，5 分钟内不再自动重试（可手动点「立即总结」）：' + (e?.message || e));
         return false;
     } finally {
         summarizing = false;
+        if (summarizeCtrl === ctrl) summarizeCtrl = null;
         renderPanel();
-        // 积压太多时一轮只吃一段，自动接着吃下一段
-        if (settings.autoEnabled && pendingCount(getContext()?.chat || [], getState()?.summarizedUpTo ?? -1) >= settings.interval) {
+        // 积压续跑只在本次成功时触发；失败时进度未推进，续跑必然无限重试
+        const pending = pendingCount(getContext()?.chat || [], getState()?.summarizedUpTo ?? -1);
+        if (settings.autoEnabled && shouldContinueBacklog(success, pending, settings.interval)) {
             setTimeout(() => summarize(), 500);
         }
     }
@@ -476,6 +528,7 @@ async function summarize({ manual = false } = {}) {
 
 function maybeAutoSummarize() {
     if (!settings.autoEnabled || summarizing) return;
+    if (isInCooldown(lastSummaryFailAt)) return; // 失败冷却中，自动总结跳过
     const st = getState();
     const chat = getContext()?.chat;
     if (!st || !Array.isArray(chat)) return;
@@ -532,58 +585,69 @@ async function parseWorldBooks() {
     if (!apiReady()) { toast('warning', '还没配置总结模型：先填 API 地址和模型（解析也用便宜模型，不用主模型）'); return false; }
     if (!st.worldBooks.length) { toast('warning', '先勾选至少一本世界书'); return false; }
     parsingWorld = true;
+    parseCtrl = new AbortController();
+    const ctrl = parseCtrl;
     renderPanel();
     const metaRef = getContext()?.chatMetadata;
     try {
         const blocks = [];
         for (const name of st.worldBooks) {
+            if (ctrl.signal.aborted) throw new DOMException('已取消', 'AbortError');
             blocks.push(...formatWorldEntries(name, await loadWorldBookEntries(name)));
         }
         if (!blocks.length) throw new Error('所选世界书没有可用条目（可能全被禁用或内容为空）');
         const chunks = chunkBlocks(blocks);
         const partials = [];
         for (const chunk of chunks) {
-            partials.push(await callChecked(buildDigestPrompt(chunk), DIGEST_HEADINGS, '提要', 3000));
+            partials.push(await callChecked(buildDigestPrompt(chunk), DIGEST_HEADINGS, '提要', 3000, ctrl.signal));
         }
         const digest = partials.length === 1
             ? partials[0]
-            : await callChecked(buildDigestPrompt(partials.join('\n\n---\n\n'), { merge: true }), DIGEST_HEADINGS, '合并提要', 3000);
+            : await callChecked(buildDigestPrompt(partials.join('\n\n---\n\n'), { merge: true }), DIGEST_HEADINGS, '合并提要', 3000, ctrl.signal);
         if (getContext()?.chatMetadata !== metaRef) return false; // 解析期间切了聊天，丢弃
         st.worldDigest = digest;
         await saveState();
+        failToastAt.delete('parse');
         toast('success', `世界书提要已生成（${st.worldBooks.length} 本、${blocks.length} 条有效条目）`);
         return true;
     } catch (e) {
-        toast('error', '解析世界书失败，已保留原提要：' + (e?.message || e));
+        if (isAbortError(e, ctrl)) toast('info', '世界书解析已取消，提要未改动');
+        else failToast('parse', 'error', '解析世界书失败，已保留原提要，不会自动重试：' + (e?.message || e));
         return false;
     } finally {
         parsingWorld = false;
+        if (parseCtrl === ctrl) parseCtrl = null;
         renderPanel();
     }
 }
 
-async function generateGuidance({ quiet = false } = {}) {
+async function generateGuidance({ quiet = false, ctrl: externalCtrl = null } = {}) {
     if (generatingGuidance) { if (!quiet) toast('info', '正在生成指导，稍等'); return false; }
     const st = getState();
     if (!st) return false;
     if (!apiReady()) { if (!quiet) toast('warning', '还没配置总结模型'); return false; }
     if (!st.worldDigest.trim()) { if (!quiet) toast('warning', '先解析世界书生成提要，指导要依据提要'); return false; }
     generatingGuidance = true;
+    const ctrl = externalCtrl || new AbortController();
+    guidanceCtrl = ctrl;
     renderPanel();
     const metaRef = getContext()?.chatMetadata;
     try {
-        const guidance = await callChecked(buildGuidancePrompt(st.worldDigest, st.archive), GUIDANCE_HEADINGS, '剧情指导', 1200);
+        const guidance = await callChecked(buildGuidancePrompt(st.worldDigest, st.archive), GUIDANCE_HEADINGS, '剧情指导', 1200, ctrl.signal);
         if (getContext()?.chatMetadata !== metaRef) return false;
         st.guidance = guidance; // 新指导替换旧的，旧指导自动过期
         await saveState();
         refreshInjection();
+        failToastAt.delete('guidance');
         if (!quiet) toast('success', '剧情指导已生成');
         return true;
     } catch (e) {
-        toast('warning', '生成剧情指导失败，已保留旧指导：' + (e?.message || e));
+        if (isAbortError(e, ctrl)) toast('info', '剧情指导生成已取消，旧指导未改动');
+        else failToast('guidance', 'warning', '生成剧情指导失败，已保留旧指导，不会自动重试：' + (e?.message || e));
         return false;
     } finally {
         generatingGuidance = false;
+        if (guidanceCtrl === ctrl) guidanceCtrl = null;
         renderPanel();
     }
 }
@@ -669,7 +733,8 @@ function renderPanel() {
     $('#stml_history_warn').hidden = changedAt < 0;
     const ta = $('#stml_archive');
     if (document.activeElement !== ta) ta.value = st?.archive || '';
-    $('#stml_summarize').disabled = summarizing;
+    const sumBtn = $('#stml_summarize');
+    if (sumBtn) sumBtn.textContent = summarizing ? '停止总结' : '立即总结';
     const digestTa = $('#stml_digest');
     if (digestTa && document.activeElement !== digestTa) digestTa.value = st?.worldDigest || '';
     const guidanceTa = $('#stml_guidance');
@@ -677,9 +742,9 @@ function renderPanel() {
     const guidanceOn = $('#stml_guidance_on');
     if (guidanceOn) guidanceOn.checked = Boolean(st?.guidanceEnabled);
     const parseBtn = $('#stml_parse_world');
-    if (parseBtn) { parseBtn.disabled = parsingWorld; parseBtn.textContent = parsingWorld ? '解析中…' : '解析世界书'; }
+    if (parseBtn) parseBtn.textContent = parsingWorld ? '停止解析' : '解析世界书';
     const genBtn = $('#stml_gen_guidance');
-    if (genBtn) { genBtn.disabled = generatingGuidance; genBtn.textContent = generatingGuidance ? '生成中…' : '生成指导'; }
+    if (genBtn) genBtn.textContent = generatingGuidance ? '停止生成' : '生成指导';
 }
 
 /** 渲染世界书多选列表；已选但不在酒馆列表里的（手动添加）也显示。 */
@@ -759,7 +824,7 @@ function bindPanel() {
         await saveState();
         renderWorldList();
     };
-    $('#stml_parse_world').onclick = () => parseWorldBooks();
+    $('#stml_parse_world').onclick = () => { if (parsingWorld) parseCtrl?.abort(); else parseWorldBooks(); };
     $('#stml_save_digest').onclick = async () => {
         const st = getState();
         if (!st) return;
@@ -784,7 +849,7 @@ function bindPanel() {
         refreshInjection();
         if (st.guidanceEnabled && !st.guidance.trim()) toast('info', '指导已启用：点「生成指导」，或等下次总结后自动生成');
     });
-    $('#stml_gen_guidance').onclick = () => generateGuidance();
+    $('#stml_gen_guidance').onclick = () => { if (generatingGuidance) guidanceCtrl?.abort(); else generateGuidance(); };
     $('#stml_save_guidance').onclick = async () => {
         const st = getState();
         if (!st) return;
@@ -803,7 +868,7 @@ function bindPanel() {
         toast('success', '指导已删除，不再注入（下次总结或手动生成会产生新的）');
     };
 
-    $('#stml_summarize').onclick = () => summarize({ manual: true });
+    $('#stml_summarize').onclick = () => { if (summarizing) summarizeCtrl?.abort(); else summarize({ manual: true }); };
     $('#stml_save_archive').onclick = async () => {
         const st = getState();
         if (!st) return;
