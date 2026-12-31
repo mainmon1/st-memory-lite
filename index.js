@@ -1,11 +1,12 @@
 /**
-* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.2.1）
+* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.2.4）
 * 后台流水线：AI 回复后按轮次自动运行，做三件事——总结档案、
 * 从接管的世界书索引里选本轮触发条目（强/中/弱）、生成剧情指导。
 * 全部走单独配置的便宜模型；未配置时绝不使用当前聊天模型。
 */
 
 export const EXT_ID = 'st-memory-lite';
+export const VERSION = '1.2.4';
 const META_KEY = 'st_memory_lite';
 const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
@@ -515,6 +516,14 @@ const cur = String(current ?? '').trim();
 if (cur && !list.includes(cur)) list.unshift(cur);
 if (!list.length) return [{ value: '', label: '（先点「获取模型列表」）', selected: true }];
 return list.map((m) => ({ value: m, label: m, selected: m === cur }));
+}
+
+/** 下拉加固检查：接口拉到多个模型、渲染后选项却只剩一项，说明面板/代码版本对不上（多半浏览器缓存旧代码）。返回警告文案或空串。 */
+export function modelSelectWarning(fetchedCount, optionCount) {
+if (Number(fetchedCount) > 1 && Number(optionCount) <= 1) {
+return `接口拉到 ${fetchedCount} 个模型，但下拉里只有 ${optionCount} 项，面板没刷新到新版代码，请刷新酒馆页面后再试`;
+}
+return '';
 }
 
 /* ---------------- 轮次计数 / 失败冷却 / 续跑决策（纯逻辑） ---------------- */
@@ -1259,7 +1268,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 function panelHtml() {
     return `
     <dialog id="stml_dialog"><div id="stml_panel">
-      <div class="stml_head"><b>轻量剧情档案</b><button id="stml_close" type="button">✕</button></div>
+      <div class="stml_head"><b>轻量剧情档案 v${VERSION}</b><button id="stml_close" type="button">✕</button></div>
       <div id="stml_status" class="stml_status"></div>
       <div id="stml_history_warn" class="stml_warn" hidden>
         检测到已总结楼层被编辑或删除，档案可能与原文对不上。
@@ -1718,6 +1727,12 @@ function bindPanel() {
             if (!models.length) {
                 noteFailure('test', '获取模型列表', '接口返回了空列表，请检查 API 地址是否填对（应以 /v1 结尾）');
                 toast('warning', '获取到 0 个模型：请检查 API 地址是否填对（应以 /v1 结尾）');
+                return;
+            }
+            const warn = modelSelectWarning(models.length, $('#stml_model_select')?.options.length ?? 0);
+            if (warn) {
+                noteFailure('test', '获取模型列表', warn);
+                toast('warning', warn);
                 return;
             }
             clearFailure('test');
