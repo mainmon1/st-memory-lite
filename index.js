@@ -1,16 +1,16 @@
 /**
-* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.3.0）
+* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.4.0）
 * 后台流水线：AI 回复后按轮次自动运行，做三件事——总结档案、
 * 从接管的世界书索引里选本轮触发条目（强/中/弱）、生成剧情指导。
 * 全部走单独配置的便宜模型；未配置时绝不使用当前聊天模型。
 */
 
 import {
-    EXT_ID, META_KEY, HIDE_MARKER, GUIDANCE_KEY, FLOOR_KEYS, TRIGGER_KEYS, TAG_THRESHOLD, WEIGHTS, WEIGHT_LABEL, DEFAULT_SETTINGS, migrateSettings, validateArchive, normalizeArchive, stripFences, fingerprint, clampChunkChars, clampFloorInjectChars, effectiveChunkLimit, isTokenLimitError, nextAdaptiveChars, chunkCharsForBudget, selectIncremental, pendingCount, recentCleanText, findHistoryChange, buildPrompt, sanitizeFloorSummaries, appendFloorSummaries, formatFloorLine, buildFloorInjection, floorBookNameFor, buildFloorBookEntries, buildWorldIndex, formatCatalog, chunkBlocks, formatTagBlocks, buildTagPrompt, parseTagLines, parseSelectionOutput, parseCombinedOutput, applyConstantTriggers, enrichTriggers, resolveTriggers, buildTriggerInjection, buildGuidanceInjection, buildSelectionPrompt, buildCombinedPrompt, extractContent, parseModels, buildModelOptions, modelSelectWarning, isInCooldown, shouldRunPipeline, shouldContinueBacklog, describeApiError, formatStageText, formatSummaryStage, formatLastFailure, isCountable, VERSION,
+    EXT_ID, META_KEY, HIDE_MARKER, GUIDANCE_KEY, FLOOR_KEYS, TRIGGER_KEYS, TAG_THRESHOLD, WEIGHTS, WEIGHT_LABEL, DEFAULT_SETTINGS, migrateSettings, validateArchive, normalizeArchive, stripFences, fingerprint, clampChunkChars, clampFloorInjectChars, effectiveChunkLimit, isTokenLimitError, nextAdaptiveChars, chunkCharsForBudget, selectIncremental, pendingCount, recentCleanText, findHistoryChange, buildPrompt, sanitizeFloorSummaries, appendFloorSummaries, formatFloorLine, buildFloorInjection, floorBookNameFor, buildFloorBookEntries, buildWorldIndex, formatCatalog, chunkBlocks, formatTagBlocks, buildTagPrompt, parseTagLines, parseSelectionOutput, parseCombinedOutput, applyConstantTriggers, enrichTriggers, resolveTriggers, buildTriggerInjection, buildGuidanceInjection, buildSelectionPrompt, buildCombinedPrompt, extractContent, parseModels, buildModelOptions, modelSelectWarning, isInCooldown, shouldRunPipeline, shouldContinueBacklog, describeApiError, formatStageText, formatSummaryStage, formatLastFailure, isCountable, VERSION, sanitizeApiProfiles, upsertApiProfile, deleteApiProfile, applyApiProfile, lastAiReplyIndex,
     apiReady as libApiReady, apiFetch as libApiFetch, callModelRaw as libCallModelRaw,
     callModel as libCallModel, callChecked as libCallChecked, callSummaryChecked as libCallSummaryChecked,
     buildPanelHtml,
-} from './lib.js?v=1.3.0';
+} from './lib.js?v=1.4.0';
 
 /* API 客户端在 lib.js，这里绑当前 settings 保持原调用方式 */
 const apiReady = () => libApiReady(settings);
@@ -948,7 +948,19 @@ function updateChunkHint() {
         + (learned ? `当前模型已记住成功档位 ${learned} 字。` : '');
 }
 
+function renderProfileSelect() {
+    const sel = $('#stml_profile_select');
+    if (!sel) return;
+    const profiles = sanitizeApiProfiles(settings.apiProfiles);
+    sel.innerHTML = profiles.length
+        ? profiles.map((p) => `<option value="${esc(p.name)}" ${p.name === settings.activeProfileName ? 'selected' : ''}>${esc(p.name)}</option>`).join('')
+        : '<option value="">（暂无方案）</option>';
+    const nameInput = $('#stml_profile_name');
+    if (nameInput && document.activeElement !== nameInput) nameInput.value = settings.activeProfileName || '';
+}
+
 function fillSettingsForm() {
+    renderProfileSelect();
     $('#stml_api_base').value = settings.apiBase;
     $('#stml_api_key').value = settings.apiKey;
     $('#stml_model').value = settings.model;
@@ -972,6 +984,7 @@ function fillSettingsForm() {
     $('#stml_floor_inject').checked = settings.floorSummaryEnabled;
     $('#stml_floor_book_sync').checked = settings.floorBookSyncEnabled;
     $('#stml_floor_chars').value = settings.floorSummaryInjectChars;
+    $('#stml_scroll_top_toggle').checked = settings.scrollTopEnabled !== false;
     updateChunkHint();
 }
 
@@ -1003,7 +1016,45 @@ function bindPanel() {
         renderPanel();
         toast('success', `已选择模型「${settings.model}」`);
     });
+    $('#stml_profile_select').addEventListener('change', (e) => {
+        if (!e.target.value) return;
+        if (!applyApiProfile(settings, e.target.value)) return;
+        fetchedModels = [];
+        saveSettings();
+        warnedNoConfig = false;
+        fillSettingsForm();
+        renderPanel();
+        toast('success', `已切换到方案「${settings.activeProfileName}」`);
+    });
+    $('#stml_profile_save').onclick = () => {
+        const name = $('#stml_profile_name').value.trim() || settings.activeProfileName || '默认方案';
+        // 以面板当前填写为准（可能还没失焦触发 change）
+        settings.apiBase = $('#stml_api_base').value.trim();
+        settings.apiKey = $('#stml_api_key').value.trim();
+        settings.model = $('#stml_model').value.trim();
+        settings.apiProfiles = upsertApiProfile(settings.apiProfiles, {
+            name, apiBase: settings.apiBase, apiKey: settings.apiKey, model: settings.model,
+        });
+        settings.activeProfileName = name;
+        saveSettings();
+        warnedNoConfig = false;
+        renderProfileSelect();
+        renderPanel();
+        toast('success', `方案「${name}」已保存`);
+    };
+    $('#stml_profile_delete').onclick = () => {
+        const name = $('#stml_profile_select').value || settings.activeProfileName;
+        if (!name) { toast('info', '没有可删除的方案'); return; }
+        if (!confirm(`删除方案「${name}」？当前填写的地址/Key/模型保留，只删方案记录。`)) return;
+        settings.apiProfiles = deleteApiProfile(settings.apiProfiles, name);
+        if (settings.activeProfileName === name) settings.activeProfileName = '';
+        saveSettings();
+        renderProfileSelect();
+        renderPanel();
+        toast('success', `方案「${name}」已删除`);
+    };
     bind('#stml_auto', 'autoEnabled', Boolean);
+    bind('#stml_scroll_top_toggle', 'scrollTopEnabled', Boolean, mountScrollTopButton);
     bind('#stml_inject', 'injectEnabled', Boolean, refreshInjection);
     bind('#stml_depth', 'injectDepth', clampDepth, refreshInjection);
     bind('#stml_hide', 'hideEnabled', Boolean, async () => { applyHide(); await getContext()?.saveChat?.(); });
@@ -1269,6 +1320,48 @@ function openPanel() {
     ensureStatusTimer();
 }
 
+
+/* ---------------- 回本轮回复顶部悬浮钮 ---------------- */
+
+function scrollToLastAiReply() {
+    const chat = getContext()?.chat || [];
+    const idx = lastAiReplyIndex(chat);
+    // 优先按 mesid 精确找最后一条 AI 回复；DOM 与 chat 对不上时退到选择器找最后一条非用户消息
+    let el = null;
+    if (idx >= 0) {
+        const matches = document.querySelectorAll(`#chat .mes[mesid="${idx}"]`);
+        el = matches[matches.length - 1] || null;
+    }
+    if (!el) {
+        const els = document.querySelectorAll('#chat .mes[is_user="false"]:not([is_system="true"])');
+        el = els[els.length - 1] || null;
+    }
+    const box = document.querySelector('#chat');
+    if (el && box?.contains(el)) {
+        // 直接算聊天容器滚动量，比 scrollIntoView 在嵌套布局里更稳
+        const top = box.scrollTop + el.getBoundingClientRect().top - box.getBoundingClientRect().top;
+        box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+        return;
+    }
+    if (el) { el.scrollIntoView({ block: 'start', behavior: 'smooth' }); return; }
+    if (box) box.scrollTop = 0; // 兜底：滚到聊天容器顶部
+}
+
+function mountScrollTopButton() {
+    let btn = $('#stml_scroll_top');
+    if (!btn) {
+        btn = document.createElement('button');
+        btn.id = 'stml_scroll_top';
+        btn.type = 'button';
+        btn.textContent = '↑';
+        btn.title = '回到本轮回复顶部';
+        btn.setAttribute('aria-label', '回到本轮回复顶部');
+        btn.addEventListener('click', scrollToLastAiReply);
+        document.body.append(btn);
+    }
+    btn.hidden = settings.scrollTopEnabled === false;
+}
+
 function mountLauncher() {
     if ($('#stml_wand_button')) return;
     const menu = $('#extensionsMenu');
@@ -1303,6 +1396,7 @@ function onEvents(names, handler) {
 function init() {
     loadSettings();
     mountLauncher();
+    mountScrollTopButton();
     setTimeout(mountLauncher, 2000); // 菜单可能晚于扩展加载出现，补挂一次
     refreshInjection();
     ensureLocalIndexQuiet();
