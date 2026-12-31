@@ -1,10 +1,10 @@
 /**
- * ST Memory Lite 纯逻辑 + API 客户端 + 面板模板（1.3.0）
+ * ST Memory Lite 纯逻辑 + API 客户端 + 面板模板（1.4.0）
  * 从 index.js 拆出：单文件过大 GitHub 推不上去。index.js 只留宿主接触面/UI/流水线。
  */
 
 export const EXT_ID = 'st-memory-lite';
-export const VERSION = '1.3.0';
+export const VERSION = '1.4.0';
 export const META_KEY = 'st_memory_lite';
 export const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
@@ -39,7 +39,58 @@ floorSummaryInjectChars: 6000, // 逐楼小结注入总字数上限，超了从�
 floorBookSyncEnabled: true, // 逐楼小结同步成「前置剧情」世界书（开时关内部逐楼注入防双份）
 summaryChunkChars: 12000, // 单段总结总输入上限（字）：模型吃得下就一次多吃，超限自动降档
 learnedChunkLimits: {}, // 按模型名记上次成功档位，下次直接用该档不再先撞 400
+apiProfiles: [], // 多方案：[{name,apiBase,apiKey,model}]，Key 只存本地 settings，不进导出档案
+activeProfileName: '', // 当前方案名
+scrollTopEnabled: true, // 右下角「回本轮回复顶部」悬浮钮
 };
+
+
+/* ---------------- API 多方案（纯逻辑） ---------------- */
+
+/** 清洗方案数组：只留有名有姓的，字段转字符串，同名后者覆盖前者。 */
+export function sanitizeApiProfiles(list) {
+const out = [];
+if (!Array.isArray(list)) return out;
+for (const p of list) {
+if (!p || typeof p !== 'object') continue;
+const name = String(p.name ?? '').trim();
+if (!name) continue;
+const profile = { name, apiBase: String(p.apiBase ?? '').trim(), apiKey: String(p.apiKey ?? '').trim(), model: String(p.model ?? '').trim() };
+const i = out.findIndex((x) => x.name === name);
+if (i >= 0) out[i] = profile; else out.push(profile);
+}
+return out;
+}
+
+/** 保存方案：同名覆盖，返回新数组（不改原数组）。 */
+export function upsertApiProfile(profiles, profile) {
+const clean = sanitizeApiProfiles([...(Array.isArray(profiles) ? profiles : []), profile]);
+return clean;
+}
+
+/** 删除方案，返回新数组。 */
+export function deleteApiProfile(profiles, name) {
+return sanitizeApiProfiles(profiles).filter((p) => p.name !== String(name ?? '').trim());
+}
+
+/** 切换方案：把方案三字段填进 settings 并记当前方案名；找不到原样返回 false。 */
+export function applyApiProfile(settings, name) {
+const p = sanitizeApiProfiles(settings?.apiProfiles).find((x) => x.name === String(name ?? '').trim());
+if (!p) return false;
+settings.apiBase = p.apiBase; settings.apiKey = p.apiKey; settings.model = p.model;
+settings.activeProfileName = p.name;
+return true;
+}
+
+/** 最后一条 AI 回复的下标（非用户、非系统）；没有返回 -1。回顶按钮靠它定位。 */
+export function lastAiReplyIndex(chat) {
+if (!Array.isArray(chat)) return -1;
+for (let i = chat.length - 1; i >= 0; i--) {
+const m = chat[i];
+if (m && !m.is_user && !m.is_system) return i;
+}
+return -1;
+}
 
 /**
 * 设置迁移：旧版 interval 是「每几楼」。旧值 1–3 直接当轮数；
@@ -63,6 +114,15 @@ s.floorSummaryEnabled = s.floorSummaryEnabled !== false;
 s.floorSummaryInjectChars = clampFloorInjectChars(s.floorSummaryInjectChars);
 s.floorBookSyncEnabled = s.floorBookSyncEnabled !== false;
 s.learnedChunkLimits = sanitizeLearnedChunkLimits(s.learnedChunkLimits);
+s.apiProfiles = sanitizeApiProfiles(s.apiProfiles);
+s.activeProfileName = String(s.activeProfileName ?? '').trim();
+if (!s.apiProfiles.length && (String(s.apiBase ?? '').trim() || String(s.apiKey ?? '').trim() || String(s.model ?? '').trim())) {
+// 旧版单配置自动迁移为「默认方案」，切换源头不用反复输入
+s.apiProfiles = [{ name: '默认方案', apiBase: String(s.apiBase ?? '').trim(), apiKey: String(s.apiKey ?? '').trim(), model: String(s.model ?? '').trim() }];
+s.activeProfileName = '默认方案';
+}
+if (s.activeProfileName && !s.apiProfiles.some((p) => p.name === s.activeProfileName)) s.activeProfileName = '';
+s.scrollTopEnabled = s.scrollTopEnabled !== false;
 return s;
 }
 
@@ -1090,6 +1150,13 @@ export function buildPanelHtml(version) {
         <div class="stml_row"><button id="stml_floor_clear" type="button" class="stml_danger">清空逐楼小结</button></div>
       </fieldset>
       <fieldset><legend>便宜模型（单独配置，不用主模型额度）</legend>
+        <label>配置方案（切换源头不用反复输入）<select id="stml_profile_select"><option value="">（暂无方案）</option></select></label>
+        <div class="stml_row">
+          <input id="stml_profile_name" type="text" placeholder="方案名，如：中转A">
+          <button id="stml_profile_save" type="button">保存方案</button>
+          <button id="stml_profile_delete" type="button" class="stml_danger">删除方案</button>
+        </div>
+        <div class="stml_hint">填好下面的地址/Key/模型后点「保存方案」（同名覆盖）；下拉切换即填充三字段。Key 只存本地设置，不进导出档案。</div>
         <label>API 地址<input id="stml_api_base" type="text" placeholder="https://example.com/v1"></label>
         <label>API Key<input id="stml_api_key" type="password" autocomplete="off"></label>
         <label>模型（下拉选择）<select id="stml_model_select"><option value="">（先点「获取模型列表」）</option></select></label>
@@ -1125,6 +1192,7 @@ export function buildPanelHtml(version) {
       </fieldset>
       <fieldset><legend>流水线设置</legend>
         <label class="stml_check"><input id="stml_auto" type="checkbox">自动运行流水线</label>
+        <label class="stml_check"><input id="stml_scroll_top_toggle" type="checkbox">显示「回本轮回复顶部」悬浮钮（右下角）</label>
         <div class="stml_radio_row">每几轮运行一次：
           <label><input type="radio" name="stml_interval_choice" value="1">1轮</label>
           <label><input type="radio" name="stml_interval_choice" value="2">2轮</label>
