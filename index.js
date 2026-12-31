@@ -273,6 +273,50 @@ export function isInCooldown(failedAt, now = Date.now(), cooldownMs = FAIL_COOLD
     return Boolean(failedAt) && now - failedAt < cooldownMs;
 }
 
+/** 模型请求超时：60 秒无响应就报错，不让用户对着「正在总结」干等。 */
+export const MODEL_TIMEOUT_MS = 60000;
+
+/**
+ * 把 API 错误翻译成人话。error 可带 code: 'timeout' | 'network' | 'http'，
+ * http 时带 status/detail；也认原生 TypeError（Failed to fetch 等）。
+ */
+export function describeApiError(error, timeoutMs = MODEL_TIMEOUT_MS) {
+    const msg = String(error?.message || error || '未知错误');
+    if (error?.code === 'timeout' || /timeout|timed out/i.test(msg)) {
+        const sec = Math.round((error?.timeoutMs || timeoutMs) / 1000);
+        return `等待模型超过${sec}秒无响应，可能是网络不通或模型太慢`;
+    }
+    const status = error?.status || Number(msg.match(/HTTP\s+(\d{3})/)?.[1]) || 0;
+    if (error?.code === 'http' || status) {
+        const detail = String(error?.detail || msg.replace(/^HTTP\s+\d{3}[：:]?\s*/, '')).trim().slice(0, 200);
+        return `API 返回 HTTP ${status || '?'}${detail ? '：' + detail : ''}`;
+    }
+    if (error?.code === 'network' || error?.name === 'TypeError'
+        || /failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
+        return `连不上 API 地址（${msg.slice(0, 120)}）：请检查 API 地址是否填对、网络/VPN 是否能通、服务是否允许浏览器跨域（CORS）`;
+    }
+    return msg;
+}
+
+/** 运行中状态文本：阶段 + 已等待秒数，让用户看得出到底在没在跑。 */
+export function formatStageText(stage, startedAt, now = Date.now()) {
+    if (!stage) return '';
+    const sec = Math.max(0, Math.floor((now - (startedAt || now)) / 1000));
+    return `${stage}… 已等待 ${sec} 秒`;
+}
+
+export function formatClock(at) {
+    const d = new Date(at);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** 上次失败常驻状态行（toast 可能被错过）：直到下次成功才清除。 */
+export function formatLastFailure(failure) {
+    if (!failure?.message) return '';
+    return `上次${failure.label || '操作'}失败（${formatClock(failure.at)}）：${failure.message}`;
+}
+
 /* ---------------- ST 宿主接触面 ---------------- */
 
 const getContext = () => { try { return globalThis.SillyTavern?.getContext?.() || null; } catch { return null; } };
@@ -292,6 +336,40 @@ let summarizeCtrl = null;
 let parseCtrl = null;
 let guidanceCtrl = null;
 const failToastAt = new Map();
+/** 运行中任务 kind -> {stage, startedAt}，总结/解析/指导/测试分别显示。 */
+const activities = new Map();
+let statusTimer = null;
+let lastFailure = null; // {kind, label, message, at}
+
+function ensureStatusTimer() {
+    if (statusTimer || !activities.size) return;
+    statusTimer = setInterval(() => {
+        // 面板关闭或任务全结束就停表，不泄漏定时器
+        if (!activities.size || !$('#stml_dialog')?.open) { stopStatusTimer(); return; }
+        updateStatusLine();
+    }, 1000);
+}
+function stopStatusTimer() {
+    if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+}
+function setActivity(kind, stage) {
+    const prev = activities.get(kind);
+    activities.set(kind, { stage, startedAt: prev?.startedAt || Date.now() });
+    ensureStatusTimer();
+    renderPanel();
+}
+function clearActivity(kind) {
+    activities.delete(kind);
+    if (!activities.size) stopStatusTimer();
+    renderPanel();
+}
+function noteFailure(kind, label, message) {
+    lastFailure = { kind, label, message, at: Date.now() };
+    renderPanel();
+}
+function clearFailure(kind) {
+    if (lastFailure?.kind === kind) lastFailure = null;
+}
 
 /** 同类失败提示冷却期内只报一次，防刷屏。 */
 function failToast(key, type, msg) {
@@ -371,7 +449,9 @@ const apiReady = () => Boolean(normalizeApiBase(settings.apiBase) && settings.mo
 async function apiFetch(path, options = {}) {
     const base = normalizeApiBase(settings.apiBase);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), options.timeout || 120000);
+    const timeoutMs = options.timeout || MODEL_TIMEOUT_MS;
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
     // 外部取消信号（面板「停止」按钮）与超时信号合并
     const external = options.signal;
     const onExternalAbort = () => ctrl.abort();
@@ -392,8 +472,26 @@ async function apiFetch(path, options = {}) {
         const text = await res.text();
         let json = null;
         try { json = JSON.parse(text); } catch { /* 非 JSON */ }
-        if (!res.ok) throw new Error(`HTTP ${res.status}：${(json?.error?.message || text || '').slice(0, 200)}`);
+        if (!res.ok) {
+            const err = new Error(`HTTP ${res.status}`);
+            err.code = 'http'; err.status = res.status;
+            err.detail = String(json?.error?.message || text || '').slice(0, 200);
+            throw err;
+        }
         return json;
+    } catch (e) {
+        if (timedOut && !external?.aborted) {
+            const err = new Error('timeout');
+            err.code = 'timeout'; err.timeoutMs = timeoutMs;
+            throw err;
+        }
+        if (e?.code === 'http' || external?.aborted || e?.name === 'AbortError') throw e;
+        if (e?.name === 'TypeError' || /failed to fetch|networkerror|load failed/i.test(String(e?.message || e))) {
+            const err = new Error(String(e?.message || e));
+            err.code = 'network';
+            throw err;
+        }
+        throw e;
     } finally {
         clearTimeout(timer);
         external?.removeEventListener?.('abort', onExternalAbort);
@@ -415,9 +513,10 @@ async function callModel(prompt, headings, maxTokens = 2500, signal) {
 }
 
 /** 调模型并轻校验标题，缺失带纠正提示重试一次；仍不合格抛错，调用方保留旧值。 */
-async function callChecked(prompt, headings, label, maxTokens, signal) {
+async function callChecked(prompt, headings, label, maxTokens, signal, onRetry) {
     let result = await callModel(prompt, headings, maxTokens, signal);
     if (!validateHeadings(result, headings).ok) {
+        onRetry?.();
         result = await callModel(prompt
             + `\n\n注意：上次输出缺少必需标题。这次必须完整输出全部标题段落：${headings.join(' ')}`, headings, maxTokens, signal);
     }
@@ -481,12 +580,13 @@ async function summarize({ manual = false } = {}) {
     summarizing = true;
     summarizeCtrl = new AbortController();
     const ctrl = summarizeCtrl;
-    renderPanel();
+    setActivity('summarize', '等待总结模型返回');
     const chatRef = chat;
     const metaRef = ctx.chatMetadata;
     let success = false;
     try {
-        const result = await callChecked(buildPrompt(st.archive, chunk.text, st.worldDigest), HEADINGS, '总结结果', undefined, ctrl.signal);
+        const result = await callChecked(buildPrompt(st.archive, chunk.text, st.worldDigest), HEADINGS, '总结结果', undefined, ctrl.signal,
+            () => setActivity('summarize', '总结结果缺标题，重新等待模型返回'));
         // 总结期间切了聊天就丢弃，避免写进别的故事
         if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
         st.archive = result;
@@ -496,11 +596,13 @@ async function summarize({ manual = false } = {}) {
         }
         st.updatedAt = Date.now();
         warnedHistory = false;
+        setActivity('summarize', '保存档案中');
         await saveState();
         refreshInjection();
         applyHide();
         toast('success', `档案已更新，总结到第 ${chunk.lastIndex + 1} 楼`);
         success = true;
+        clearFailure('summarize');
         lastSummaryFailAt = 0;
         failToastAt.delete('summarize');
         // 指导开关开且有提要时顺带刷新指导；失败不阻塞总结，保留旧指导
@@ -511,13 +613,19 @@ async function summarize({ manual = false } = {}) {
     } catch (e) {
         // 失败/取消都进入冷却：绝不自动续跑，冷却期内自动总结跳过，手动不受限
         lastSummaryFailAt = Date.now();
-        if (isAbortError(e, ctrl)) toast('info', '总结已取消，档案和进度未改动');
-        else failToast('summarize', 'error', '总结失败，进度未推进，5 分钟内不再自动重试（可手动点「立即总结」）：' + (e?.message || e));
+        if (isAbortError(e, ctrl)) {
+            noteFailure('summarize', '总结', '已取消，档案和进度未改动');
+            toast('info', '总结已取消，档案和进度未改动');
+        } else {
+            const msg = describeApiError(e);
+            noteFailure('summarize', '总结', msg);
+            failToast('summarize', 'error', '总结失败，进度未推进，5 分钟内不再自动重试（可手动点「立即总结」）：' + msg);
+        }
         return false;
     } finally {
         summarizing = false;
         if (summarizeCtrl === ctrl) summarizeCtrl = null;
-        renderPanel();
+        clearActivity('summarize');
         // 积压续跑只在本次成功时触发；失败时进度未推进，续跑必然无限重试
         const pending = pendingCount(getContext()?.chat || [], getState()?.summarizedUpTo ?? -1);
         if (settings.autoEnabled && shouldContinueBacklog(success, pending, settings.interval)) {
@@ -582,42 +690,56 @@ async function parseWorldBooks() {
     if (parsingWorld) { toast('info', '正在解析世界书，稍等'); return false; }
     const st = getState();
     if (!st) return false;
-    if (!apiReady()) { toast('warning', '还没配置总结模型：先填 API 地址和模型（解析也用便宜模型，不用主模型）'); return false; }
-    if (!st.worldBooks.length) { toast('warning', '先勾选至少一本世界书'); return false; }
+    if (!apiReady()) { noteFailure('parse', '解析', '还没配置总结模型：先填 API 地址和模型'); toast('warning', '还没配置总结模型：先填 API 地址和模型（解析也用便宜模型，不用主模型）'); return false; }
+    if (!st.worldBooks.length) { noteFailure('parse', '解析', '还没勾选世界书'); toast('warning', '先勾选至少一本世界书'); return false; }
     parsingWorld = true;
     parseCtrl = new AbortController();
     const ctrl = parseCtrl;
-    renderPanel();
+    setActivity('parse', '读取世界书');
     const metaRef = getContext()?.chatMetadata;
     try {
         const blocks = [];
-        for (const name of st.worldBooks) {
+        for (let i = 0; i < st.worldBooks.length; i++) {
+            const name = st.worldBooks[i];
             if (ctrl.signal.aborted) throw new DOMException('已取消', 'AbortError');
+            setActivity('parse', `读取世界书《${name}》（${i + 1}/${st.worldBooks.length}）`);
             blocks.push(...formatWorldEntries(name, await loadWorldBookEntries(name)));
         }
         if (!blocks.length) throw new Error('所选世界书没有可用条目（可能全被禁用或内容为空）');
         const chunks = chunkBlocks(blocks);
         const partials = [];
-        for (const chunk of chunks) {
-            partials.push(await callChecked(buildDigestPrompt(chunk), DIGEST_HEADINGS, '提要', 3000, ctrl.signal));
+        for (let i = 0; i < chunks.length; i++) {
+            setActivity('parse', `解析第 ${i + 1}/${chunks.length} 块，等待模型返回`);
+            partials.push(await callChecked(buildDigestPrompt(chunks[i]), DIGEST_HEADINGS, '提要', 3000, ctrl.signal,
+                () => setActivity('parse', `第 ${i + 1}/${chunks.length} 块结果缺标题，重新等待模型返回`)));
         }
+        if (partials.length > 1) setActivity('parse', '合并提要，等待模型返回');
         const digest = partials.length === 1
             ? partials[0]
-            : await callChecked(buildDigestPrompt(partials.join('\n\n---\n\n'), { merge: true }), DIGEST_HEADINGS, '合并提要', 3000, ctrl.signal);
+            : await callChecked(buildDigestPrompt(partials.join('\n\n---\n\n'), { merge: true }), DIGEST_HEADINGS, '合并提要', 3000, ctrl.signal,
+                () => setActivity('parse', '合并结果缺标题，重新等待模型返回'));
         if (getContext()?.chatMetadata !== metaRef) return false; // 解析期间切了聊天，丢弃
         st.worldDigest = digest;
+        setActivity('parse', '保存提要中');
         await saveState();
+        clearFailure('parse');
         failToastAt.delete('parse');
         toast('success', `世界书提要已生成（${st.worldBooks.length} 本、${blocks.length} 条有效条目）`);
         return true;
     } catch (e) {
-        if (isAbortError(e, ctrl)) toast('info', '世界书解析已取消，提要未改动');
-        else failToast('parse', 'error', '解析世界书失败，已保留原提要，不会自动重试：' + (e?.message || e));
+        if (isAbortError(e, ctrl)) {
+            noteFailure('parse', '解析', '已取消，提要未改动');
+            toast('info', '世界书解析已取消，提要未改动');
+        } else {
+            const msg = describeApiError(e);
+            noteFailure('parse', '解析', msg);
+            failToast('parse', 'error', '解析世界书失败，已保留原提要，不会自动重试：' + msg);
+        }
         return false;
     } finally {
         parsingWorld = false;
         if (parseCtrl === ctrl) parseCtrl = null;
-        renderPanel();
+        clearActivity('parse');
     }
 }
 
@@ -625,30 +747,40 @@ async function generateGuidance({ quiet = false, ctrl: externalCtrl = null } = {
     if (generatingGuidance) { if (!quiet) toast('info', '正在生成指导，稍等'); return false; }
     const st = getState();
     if (!st) return false;
-    if (!apiReady()) { if (!quiet) toast('warning', '还没配置总结模型'); return false; }
-    if (!st.worldDigest.trim()) { if (!quiet) toast('warning', '先解析世界书生成提要，指导要依据提要'); return false; }
+    if (!apiReady()) { if (!quiet) { noteFailure('guidance', '生成指导', '还没配置总结模型'); toast('warning', '还没配置总结模型'); } return false; }
+    if (!st.worldDigest.trim()) { if (!quiet) { noteFailure('guidance', '生成指导', '还没有世界书提要，先解析世界书'); toast('warning', '先解析世界书生成提要，指导要依据提要'); } return false; }
     generatingGuidance = true;
     const ctrl = externalCtrl || new AbortController();
     guidanceCtrl = ctrl;
-    renderPanel();
+    const actKind = externalCtrl ? 'summarize' : 'guidance';
+    setActivity(actKind, '生成剧情指导，等待模型返回');
     const metaRef = getContext()?.chatMetadata;
     try {
-        const guidance = await callChecked(buildGuidancePrompt(st.worldDigest, st.archive), GUIDANCE_HEADINGS, '剧情指导', 1200, ctrl.signal);
+        const guidance = await callChecked(buildGuidancePrompt(st.worldDigest, st.archive), GUIDANCE_HEADINGS, '剧情指导', 1200, ctrl.signal,
+            () => setActivity(actKind, '指导结果缺标题，重新等待模型返回'));
         if (getContext()?.chatMetadata !== metaRef) return false;
         st.guidance = guidance; // 新指导替换旧的，旧指导自动过期
+        setActivity(actKind, '保存指导中');
         await saveState();
         refreshInjection();
+        clearFailure('guidance');
         failToastAt.delete('guidance');
         if (!quiet) toast('success', '剧情指导已生成');
         return true;
     } catch (e) {
-        if (isAbortError(e, ctrl)) toast('info', '剧情指导生成已取消，旧指导未改动');
-        else failToast('guidance', 'warning', '生成剧情指导失败，已保留旧指导，不会自动重试：' + (e?.message || e));
+        if (isAbortError(e, ctrl)) {
+            noteFailure('guidance', '生成指导', '已取消，旧指导未改动');
+            toast('info', '剧情指导生成已取消，旧指导未改动');
+        } else {
+            const msg = describeApiError(e);
+            noteFailure('guidance', '生成指导', msg);
+            failToast('guidance', 'warning', '生成剧情指导失败，已保留旧指导，不会自动重试：' + msg);
+        }
         return false;
     } finally {
         generatingGuidance = false;
         if (guidanceCtrl === ctrl) guidanceCtrl = null;
-        renderPanel();
+        if (!externalCtrl) clearActivity('guidance'); else renderPanel();
     }
 }
 
@@ -720,16 +852,30 @@ function panelHtml() {
     </div></dialog>`;
 }
 
+/** 状态行：运行中任务（阶段+秒数）优先，其次上次失败，最后常规进度。 */
+function statusText() {
+    const st = getState();
+    const chat = getContext()?.chat || [];
+    const pending = st ? pendingCount(chat, st.summarizedUpTo) : 0;
+    const lines = [...activities.values()].map((a) => formatStageText(a.stage, a.startedAt));
+    if (!lines.length && lastFailure) lines.push(formatLastFailure(lastFailure));
+    lines.push(`已总结到第 ${(st?.summarizedUpTo ?? -1) + 1} 楼 · 待总结 ${pending} 楼 · 距下次自动总结还差 ${Math.max(0, settings.interval - pending)} 楼${apiReady() ? '' : ' · 未配置总结模型'}`);
+    return lines.join('\n');
+}
+
+/** 每秒只刷状态行，不整面板重渲染。 */
+function updateStatusLine() {
+    const el = $('#stml_status');
+    if (el) el.textContent = statusText();
+}
+
 function renderPanel() {
     const panel = $('#stml_panel');
     if (!panel) return;
     const st = getState();
     const chat = getContext()?.chat || [];
-    const pending = st ? pendingCount(chat, st.summarizedUpTo) : 0;
     const changedAt = st ? findHistoryChange(chat, st.summarizedUpTo, st.fingerprints) : -1;
-    $('#stml_status').textContent = summarizing
-        ? '正在总结中…（不影响你继续聊天）'
-        : `已总结到第 ${(st?.summarizedUpTo ?? -1) + 1} 楼 · 待总结 ${pending} 楼 · 距下次自动总结还差 ${Math.max(0, settings.interval - pending)} 楼${apiReady() ? '' : ' · 未配置总结模型'}`;
+    updateStatusLine();
     $('#stml_history_warn').hidden = changedAt < 0;
     const ta = $('#stml_archive');
     if (document.activeElement !== ta) ta.value = st?.archive || '';
@@ -793,6 +939,7 @@ function bindPanel() {
     const dlg = $('#stml_dialog');
     $('#stml_close').onclick = () => dlg.close();
     dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener('close', stopStatusTimer); // 面板关了停秒表，不泄漏
 
     const bind = (id, key, parse = (v) => v, after) => {
         $(id).addEventListener('change', (e) => {
@@ -935,17 +1082,33 @@ function bindPanel() {
         e.target.value = '';
     };
     $('#stml_fetch_models').onclick = async () => {
+        const t0 = Date.now();
+        setActivity('test', '获取模型列表，等待 API 返回');
         try {
             const models = parseModels(await apiFetch('/models', { timeout: 30000 }));
             $('#stml_models').innerHTML = models.map((m) => `<option value="${esc(m)}">`).join('');
-            toast('success', `获取到 ${models.length} 个模型，点模型框选择`);
-        } catch (err) { toast('error', '获取模型列表失败：' + err.message); }
+            clearFailure('test');
+            toast('success', `获取到 ${models.length} 个模型（耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒），点模型框选择`);
+        } catch (err) {
+            const msg = describeApiError(err, 30000);
+            noteFailure('test', '获取模型列表', msg);
+            toast('error', '获取模型列表失败：' + msg);
+        } finally { clearActivity('test'); }
     };
     $('#stml_test').onclick = async () => {
+        const t0 = Date.now();
+        setActivity('test', '测试连接，等待 API 返回');
         try {
-            await apiFetch('/models', { timeout: 30000 });
-            toast('success', '连接正常');
-        } catch (err) { toast('error', '连接失败：' + err.message); }
+            const models = parseModels(await apiFetch('/models', { timeout: 30000 }));
+            clearFailure('test');
+            const cur = settings.model?.trim();
+            const warn = cur && models.length && !models.includes(cur) ? `；注意：当前填的模型「${cur}」不在列表里` : '';
+            toast('success', `连接正常：获取到 ${models.length} 个模型，耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒${warn}`);
+        } catch (err) {
+            const msg = describeApiError(err, 30000);
+            noteFailure('test', '测试连接', msg);
+            toast('error', '连接失败：' + msg);
+        } finally { clearActivity('test'); }
     };
 }
 
@@ -959,6 +1122,7 @@ function openPanel() {
     renderWorldList();
     const dlg = $('#stml_dialog');
     if (!dlg.open) dlg.showModal();
+    ensureStatusTimer(); // 有任务在跑时恢复秒数更新
 }
 
 function mountLauncher() {

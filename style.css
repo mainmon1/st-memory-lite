@@ -8,7 +8,7 @@
 }
 .stml_head { display: flex; justify-content: space-between; align-items: center; font-size: 16px; margin-bottom: 8px; }
 .stml_head button { background: none; border: none; color: inherit; font-size: 16px; cursor: pointer; }
-.stml_status { opacity: .85; margin-bottom: 8px; }
+.stml_status { opacity: .85; margin-bottom: 8px; white-space: pre-line; word-break: break-word; }
 .stml_warn { background: rgba(255,170,0,.15); border: 1px solid rgba(255,170,0,.5); border-radius: 8px; padding: 8px; margin-bottom: 8px; }
 #stml_archive { width: 100%; box-sizing: border-box; border-radius: 8px; padding: 8px; resize: vertical; }
 .stml_row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
