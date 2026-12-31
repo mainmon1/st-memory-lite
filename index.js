@@ -508,6 +508,15 @@ const arr = Array.isArray(json?.data)? json.data: [];
 return arr.map((m) => m?.id).filter((id) => typeof id === 'string' && id).sort();
 }
 
+/** 模型下拉选项：当前已填模型不在列表里也保留并选中；空列表只剩占位。 */
+export function buildModelOptions(models, current) {
+const list = [...new Set((Array.isArray(models)? models: []).filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim()))];
+const cur = String(current ?? '').trim();
+if (cur && !list.includes(cur)) list.unshift(cur);
+if (!list.length) return [{ value: '', label: '（先点「获取模型列表」）', selected: true }];
+return list.map((m) => ({ value: m, label: m, selected: m === cur }));
+}
+
 /* ---------------- 轮次计数 / 失败冷却 / 续跑决策（纯逻辑） ---------------- */
 
 /** 自动流水线失败后的冷却时长：冷却期内不再自动重试，手动运行不受限。 */
@@ -1268,7 +1277,8 @@ function panelHtml() {
       <fieldset><legend>便宜模型（单独配置，不用主模型额度）</legend>
         <label>API 地址<input id="stml_api_base" type="text" placeholder="https://example.com/v1"></label>
         <label>API Key<input id="stml_api_key" type="password" autocomplete="off"></label>
-        <label>模型<input id="stml_model" type="text" list="stml_models" placeholder="便宜小模型即可"><datalist id="stml_models"></datalist></label>
+        <label>模型（下拉选择）<select id="stml_model_select"><option value="">（先点「获取模型列表」）</option></select></label>
+        <label>或手动填模型名<input id="stml_model" type="text" placeholder="便宜小模型即可"></label>
         <div class="stml_row">
           <button id="stml_fetch_models" type="button">获取模型列表</button>
           <button id="stml_test" type="button">测试连接</button>
@@ -1490,10 +1500,19 @@ async function renderWorldList() {
     });
 }
 
+let fetchedModels = [];
+function renderModelSelect() {
+    const sel = $('#stml_model_select');
+    if (!sel) return;
+    sel.innerHTML = buildModelOptions(fetchedModels, settings.model)
+        .map((o) => `<option value="${esc(o.value)}" ${o.selected ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+}
+
 function fillSettingsForm() {
     $('#stml_api_base').value = settings.apiBase;
     $('#stml_api_key').value = settings.apiKey;
     $('#stml_model').value = settings.model;
+    renderModelSelect();
     $('#stml_auto').checked = settings.autoEnabled;
     document.querySelectorAll('input[name="stml_interval_choice"]').forEach((r) => {
         r.checked = r.value === settings.intervalChoice;
@@ -1528,7 +1547,16 @@ function bindPanel() {
     };
     bind('#stml_api_base', 'apiBase', (v) => v.trim());
     bind('#stml_api_key', 'apiKey', (v) => v.trim());
-    bind('#stml_model', 'model', (v) => v.trim());
+    bind('#stml_model', 'model', (v) => v.trim(), renderModelSelect);
+    $('#stml_model_select').addEventListener('change', (e) => {
+        if (!e.target.value) return;
+        settings.model = e.target.value;
+        $('#stml_model').value = settings.model;
+        saveSettings();
+        warnedNoConfig = false;
+        renderPanel();
+        toast('success', `已选择模型「${settings.model}」`);
+    });
     bind('#stml_auto', 'autoEnabled', Boolean);
     bind('#stml_inject', 'injectEnabled', Boolean, refreshInjection);
     bind('#stml_depth', 'injectDepth', clampDepth, refreshInjection);
@@ -1685,9 +1713,15 @@ function bindPanel() {
         setActivity('test', '获取模型列表，等待 API 返回');
         try {
             const models = parseModels(await apiFetch('/models', { timeout: 30000 }));
-            $('#stml_models').innerHTML = models.map((m) => `<option value="${esc(m)}">`).join('');
+            fetchedModels = models;
+            renderModelSelect();
+            if (!models.length) {
+                noteFailure('test', '获取模型列表', '接口返回了空列表，请检查 API 地址是否填对（应以 /v1 结尾）');
+                toast('warning', '获取到 0 个模型：请检查 API 地址是否填对（应以 /v1 结尾）');
+                return;
+            }
             clearFailure('test');
-            toast('success', `获取到 ${models.length} 个模型（耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒），点模型框选择`);
+            toast('success', `已获取 ${models.length} 个模型（耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒），点「模型（下拉选择）」选择`);
         } catch (err) {
             const msg = describeApiError(err, 30000);
             noteFailure('test', '获取模型列表', msg);
@@ -1700,6 +1734,7 @@ function bindPanel() {
         let models;
         try {
             models = parseModels(await apiFetch('/models', { timeout: 30000 }));
+            fetchedModels = models; renderModelSelect();
         } catch (err) {
             const msg = describeApiError(err, 30000);
             noteFailure('test', '测试连接', msg);
