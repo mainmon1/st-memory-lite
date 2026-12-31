@@ -8,12 +8,16 @@ export const EXT_ID = 'st-memory-lite';
 const META_KEY = 'st_memory_lite';
 const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
+export const DIGEST_HEADINGS = ['【世界规则】', '【势力与地点】', '【人物设定】', '【剧情钩子】', '【矛盾与重复】'];
+export const GUIDANCE_HEADINGS = ['【接下来往哪走】', '【不能怎么写】', '【突出什么】'];
+export const GUIDANCE_KEY = EXT_ID + '_guidance';
 
 export const DEFAULT_SETTINGS = {
     apiBase: '', apiKey: '', model: '',
     autoEnabled: true, interval: 10,
     injectEnabled: true, injectDepth: 2,
     hideEnabled: false, hideKeepRecent: 12,
+    guidanceDepth: 1,
 };
 
 /* ---------------- 纯逻辑（可单测） ---------------- */
@@ -32,11 +36,11 @@ export function cleanText(raw) {
     return t.replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-/** 六个标题齐全且顺序正确才算合格档案。 */
-export function validateArchive(text) {
+/** 标题齐全且顺序正确才算合格。 */
+export function validateHeadings(text, headings) {
     const t = String(text ?? '');
     let pos = -1;
-    for (const h of HEADINGS) {
+    for (const h of headings) {
         const i = t.indexOf(h, pos + 1);
         if (i < 0) return { ok: false, missing: h };
         pos = i;
@@ -44,14 +48,21 @@ export function validateArchive(text) {
     return { ok: true };
 }
 
-/** 去掉模型可能带的代码围栏和标题前废话。 */
-export function normalizeArchive(text) {
+/** 六个标题齐全且顺序正确才算合格档案。 */
+export const validateArchive = (text) => validateHeadings(text, HEADINGS);
+export const validateDigest = (text) => validateHeadings(text, DIGEST_HEADINGS);
+export const validateGuidance = (text) => validateHeadings(text, GUIDANCE_HEADINGS);
+
+/** 去掉模型可能带的代码围栏和首个标题前废话。 */
+export function normalizeHeaded(text, headings) {
     let t = String(text ?? '').trim();
     t = t.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/, '').trim();
-    const i = t.indexOf(HEADINGS[0]);
+    const i = t.indexOf(headings[0]);
     if (i > 0) t = t.slice(i).trim();
     return t;
 }
+
+export const normalizeArchive = (text) => normalizeHeaded(text, HEADINGS);
 
 /** FNV-1a 指纹，用于检测已总结楼层被编辑/删除。 */
 export function fingerprint(text) {
@@ -108,7 +119,13 @@ export function findHistoryChange(chat, summarizedUpTo, fingerprints) {
     return -1;
 }
 
-export function buildPrompt(oldArchive, newText) {
+/** 提要喂给总结模型时截断，避免挤占新对话。 */
+export function truncateForPrompt(text, maxChars = 3000) {
+    const t = String(text ?? '').trim();
+    return t.length > maxChars ? t.slice(0, maxChars) + '\n（提要过长，已截断）' : t;
+}
+
+export function buildPrompt(oldArchive, newText, worldDigest = '') {
     return [
         '你是一个剧情档案维护员。下面给你一份旧档案和一段新对话，请把新对话合并进档案，输出更新后的完整档案。',
         '',
@@ -124,10 +141,107 @@ export function buildPrompt(oldArchive, newText) {
         '',
         '旧档案：',
         oldArchive?.trim() ? oldArchive.trim() : '（空，这是第一次总结）',
+        ...(worldDigest?.trim() ? [
+            '',
+            '世界书提要（仅作设定参考，帮助人名与规则不写错；提要里写的是设定，不代表已发生，不要把未发生的事写进档案）：',
+            truncateForPrompt(worldDigest),
+        ] : []),
         '',
         '新对话：',
         newText,
     ].join('\n');
+}
+
+/* ---------------- 世界书解析 / 剧情指导（纯逻辑） ---------------- */
+
+/**
+ * 把一本世界书的条目拼成待解析文本块数组。
+ * entries 可以是 ST 的 {uid: entry} 对象，也可以是数组。
+ * 跳过禁用条目和空内容；保留标题、关键词、常驻标记供模型理解触发方式。
+ */
+export function formatWorldEntries(bookName, entries) {
+    const list = Array.isArray(entries) ? entries : Object.values(entries || {});
+    const blocks = [];
+    for (const e of list) {
+        if (!e || e.disable) continue;
+        const content = String(e.content ?? '').trim();
+        if (!content) continue;
+        const title = String(e.comment || e.name || '').trim();
+        const keys = [...(Array.isArray(e.key) ? e.key : []), ...(Array.isArray(e.keysecondary) ? e.keysecondary : [])]
+            .map((k) => String(k).trim()).filter(Boolean);
+        const head = [`[世界书《${bookName}》条目${title ? '：' + title : ''}]`];
+        if (e.constant) head.push('（常驻条目）');
+        if (keys.length) head.push('触发词：' + keys.join('、'));
+        blocks.push(head.join(' ') + '\n' + content);
+    }
+    return blocks;
+}
+
+/** 把文本块打包成不超过 maxChars 的分块；单块超长则硬切。 */
+export function chunkBlocks(blocks, maxChars = 12000) {
+    const chunks = [];
+    let cur = '';
+    const flush = () => { if (cur) { chunks.push(cur); cur = ''; } };
+    for (const block of blocks || []) {
+        let b = String(block ?? '');
+        while (b.length > maxChars) {
+            flush();
+            chunks.push(b.slice(0, maxChars));
+            b = b.slice(maxChars);
+        }
+        if (!b) continue;
+        if (cur && cur.length + 2 + b.length > maxChars) flush();
+        cur = cur ? cur + '\n\n' + b : b;
+    }
+    flush();
+    return chunks;
+}
+
+export function buildDigestPrompt(chunkText, { merge = false } = {}) {
+    return [
+        merge
+            ? '下面是同一批世界书分段解析出的多份提要，请合并成一份完整提要，去掉重复，保留全部关键设定。'
+            : '你是一个世界书整理员。下面是世界书条目原文，请提炼成结构化提要。',
+        '',
+        '硬性规则：',
+        '1. 只输出提要正文，不要解释、不要代码围栏。',
+        '2. 必须按顺序使用这五个标题，一字不差：' + DIGEST_HEADINGS.join(' '),
+        '3. 只整理原文已有的设定，不许编造新设定；某栏原文没有就写「无」。',
+        '4. 【矛盾与重复】指出条目之间互相冲突或重复的内容，没有就写「未发现」。',
+        '5. 【剧情钩子】只记原文埋下的伏笔、未解之谜、可展开的冲突点。',
+        '6. 总长控制在约2000字以内，条目式短句。',
+        '',
+        merge ? '分段提要：' : '世界书条目：',
+        chunkText,
+    ].join('\n');
+}
+
+export function buildGuidancePrompt(worldDigest, archive) {
+    return [
+        '你是一个剧情副驾驶。依据世界书提要和当前剧情档案，给下一段剧情写一份简短指导。',
+        '',
+        '硬性规则：',
+        '1. 只输出指导正文，不要解释、不要代码围栏。',
+        '2. 必须按顺序使用这三个标题，一字不差：' + GUIDANCE_HEADINGS.join(' '),
+        '3. 【接下来往哪走】结合未决事项和剧情钩子给 1-3 个方向，不要写具体台词，不要替用户做决定。',
+        '4. 【不能怎么写】列违背世界规则或人物设定的红线。',
+        '5. 【突出什么】指出下一段最该强调的情绪、关系或悬念。',
+        '6. 这是方向建议不是剧本：不得要求剧情无视用户接下来输入的内容。总长约400字以内。',
+        '',
+        '世界书提要：',
+        truncateForPrompt(worldDigest, 4000) || '（无）',
+        '',
+        '当前剧情档案：',
+        archive?.trim() ? archive.trim() : '（档案为空，剧情刚开始）',
+    ].join('\n');
+}
+
+/** 指导注入文本：软建议，用户输入优先，防塌房。 */
+export function buildGuidanceInjection(guidance) {
+    const g = String(guidance ?? '').trim();
+    if (!g) return '';
+    return '以下是剧情指导（方向建议，不是剧本）：请自然地朝这个方向推进，但用户最新输入优先；'
+        + '若用户意图与指导冲突，一律以用户为准，不得违背或纠正用户。\n' + g;
 }
 
 export function normalizeApiBase(base) {
@@ -154,6 +268,8 @@ const toast = (type, msg) => {
 
 let settings = { ...DEFAULT_SETTINGS };
 let summarizing = false;
+let parsingWorld = false;
+let generatingGuidance = false;
 let warnedNoConfig = false;
 let warnedHistory = false;
 
@@ -188,6 +304,11 @@ function getState() {
     }
     const st = ctx.chatMetadata[META_KEY];
     if (!Array.isArray(st.fingerprints)) st.fingerprints = [];
+    // 世界书选择/提要/指导同样按聊天存：不同故事用不同世界书，删聊天一起删
+    if (!Array.isArray(st.worldBooks)) st.worldBooks = [];
+    if (typeof st.worldDigest !== 'string') st.worldDigest = '';
+    if (typeof st.guidance !== 'string') st.guidance = '';
+    if (typeof st.guidanceEnabled !== 'boolean') st.guidanceEnabled = false; // 默认关，解析完手动开
     return st;
 }
 
@@ -209,6 +330,8 @@ function refreshInjection() {
         : '';
     // position 1 = IN_CHAT 按深度插入，role 0 = SYSTEM
     ctx.setExtensionPrompt(EXT_ID, text, 1, Math.max(0, Math.min(50, Number(settings.injectDepth) || 0)), false, 0);
+    const guidance = st?.guidanceEnabled ? buildGuidanceInjection(st.guidance) : '';
+    ctx.setExtensionPrompt(GUIDANCE_KEY, guidance, 1, Math.max(0, Math.min(50, Number(settings.guidanceDepth) || 0)), false, 0);
 }
 
 /* ---------------- 总结 API ---------------- */
@@ -237,17 +360,29 @@ async function apiFetch(path, options = {}) {
     } finally { clearTimeout(timer); }
 }
 
-async function callSummaryModel(prompt) {
+async function callModel(prompt, headings, maxTokens = 2500) {
     const json = await apiFetch('/chat/completions', {
         method: 'POST',
         body: JSON.stringify({
             model: settings.model.trim(),
             messages: [{ role: 'user', content: prompt }],
             temperature: 0.2,
-            max_tokens: 2500,
+            max_tokens: maxTokens,
         }),
     });
-    return normalizeArchive(extractContent(json));
+    return normalizeHeaded(extractContent(json), headings);
+}
+
+/** 调模型并轻校验标题，缺失带纠正提示重试一次；仍不合格抛错，调用方保留旧值。 */
+async function callChecked(prompt, headings, label, maxTokens) {
+    let result = await callModel(prompt, headings, maxTokens);
+    if (!validateHeadings(result, headings).ok) {
+        result = await callModel(prompt
+            + `\n\n注意：上次输出缺少必需标题。这次必须完整输出全部标题段落：${headings.join(' ')}`, headings, maxTokens);
+    }
+    const check = validateHeadings(result, headings);
+    if (!check.ok) throw new Error(`${label}缺少标题 ${check.missing}，已保留原有内容`);
+    return result;
 }
 
 /* ---------------- 隐藏已总结楼层 ---------------- */
@@ -307,13 +442,7 @@ async function summarize({ manual = false } = {}) {
     const chatRef = chat;
     const metaRef = ctx.chatMetadata;
     try {
-        let result = await callSummaryModel(buildPrompt(st.archive, chunk.text));
-        if (!validateArchive(result).ok) {
-            result = await callSummaryModel(buildPrompt(st.archive, chunk.text)
-                + '\n\n注意：上次输出缺少必需标题。这次必须完整输出六个标题段落：' + HEADINGS.join(' '));
-        }
-        const check = validateArchive(result);
-        if (!check.ok) throw new Error(`总结结果缺少标题 ${check.missing}，已保留旧档案`);
+        const result = await callChecked(buildPrompt(st.archive, chunk.text, st.worldDigest), HEADINGS, '总结结果');
         // 总结期间切了聊天就丢弃，避免写进别的故事
         if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
         st.archive = result;
@@ -327,6 +456,10 @@ async function summarize({ manual = false } = {}) {
         refreshInjection();
         applyHide();
         toast('success', `档案已更新，总结到第 ${chunk.lastIndex + 1} 楼`);
+        // 指导开关开且有提要时顺带刷新指导；失败不阻塞总结，保留旧指导
+        if (st.guidanceEnabled && st.worldDigest.trim()) {
+            await generateGuidance({ quiet: true }).catch(() => { /* generateGuidance 内部已提示 */ });
+        }
         return true;
     } catch (e) {
         toast('error', '总结失败，进度未推进，下次会自动重试：' + (e?.message || e));
@@ -347,6 +480,112 @@ function maybeAutoSummarize() {
     const chat = getContext()?.chat;
     if (!st || !Array.isArray(chat)) return;
     if (pendingCount(chat, st.summarizedUpTo) >= Math.max(1, Number(settings.interval) || 10)) summarize();
+}
+
+/* ---------------- 世界书读取 / 解析 / 指导 ---------------- */
+
+/**
+ * 列出酒馆已有世界书名。优先 getContext().getWorldInfoNames()（ST 1.18+），
+ * 其次 context 上的数组字段，最后读世界书下拉框 DOM；都取不到返回空数组，面板允许手动输入。
+ */
+async function listWorldBookNames() {
+    const ctx = getContext();
+    try {
+        if (typeof ctx?.getWorldInfoNames === 'function') {
+            const names = await ctx.getWorldInfoNames();
+            if (Array.isArray(names) && names.length) return names.map(String);
+        }
+    } catch { /* 走兜底 */ }
+    for (const key of ['worldNames', 'world_names']) {
+        if (Array.isArray(ctx?.[key]) && ctx[key].length) return ctx[key].map(String);
+    }
+    const names = new Set();
+    document.querySelectorAll('#world_editor_select option, #world_info option').forEach((opt) => {
+        const text = opt.textContent?.trim();
+        if (text && !['None', '— None —', '无'].includes(text)) names.add(text);
+    });
+    return [...names];
+}
+
+/** 读一本世界书的条目。优先 getContext().loadWorldInfo(name)，兜底走 ST 后端接口。 */
+async function loadWorldBookEntries(name) {
+    const ctx = getContext();
+    if (typeof ctx?.loadWorldInfo === 'function') {
+        const data = await ctx.loadWorldInfo(name);
+        if (data?.entries) return data.entries;
+    }
+    const headers = typeof ctx?.getRequestHeaders === 'function'
+        ? ctx.getRequestHeaders() : { 'Content-Type': 'application/json' };
+    const res = await fetch('/api/worldinfo/get', {
+        method: 'POST', headers, body: JSON.stringify({ name }),
+    });
+    if (!res.ok) throw new Error(`读取世界书《${name}》失败：HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data?.entries) throw new Error(`世界书《${name}》不存在或没有条目`);
+    return data.entries;
+}
+
+async function parseWorldBooks() {
+    if (parsingWorld) { toast('info', '正在解析世界书，稍等'); return false; }
+    const st = getState();
+    if (!st) return false;
+    if (!apiReady()) { toast('warning', '还没配置总结模型：先填 API 地址和模型（解析也用便宜模型，不用主模型）'); return false; }
+    if (!st.worldBooks.length) { toast('warning', '先勾选至少一本世界书'); return false; }
+    parsingWorld = true;
+    renderPanel();
+    const metaRef = getContext()?.chatMetadata;
+    try {
+        const blocks = [];
+        for (const name of st.worldBooks) {
+            blocks.push(...formatWorldEntries(name, await loadWorldBookEntries(name)));
+        }
+        if (!blocks.length) throw new Error('所选世界书没有可用条目（可能全被禁用或内容为空）');
+        const chunks = chunkBlocks(blocks);
+        const partials = [];
+        for (const chunk of chunks) {
+            partials.push(await callChecked(buildDigestPrompt(chunk), DIGEST_HEADINGS, '提要', 3000));
+        }
+        const digest = partials.length === 1
+            ? partials[0]
+            : await callChecked(buildDigestPrompt(partials.join('\n\n---\n\n'), { merge: true }), DIGEST_HEADINGS, '合并提要', 3000);
+        if (getContext()?.chatMetadata !== metaRef) return false; // 解析期间切了聊天，丢弃
+        st.worldDigest = digest;
+        await saveState();
+        toast('success', `世界书提要已生成（${st.worldBooks.length} 本、${blocks.length} 条有效条目）`);
+        return true;
+    } catch (e) {
+        toast('error', '解析世界书失败，已保留原提要：' + (e?.message || e));
+        return false;
+    } finally {
+        parsingWorld = false;
+        renderPanel();
+    }
+}
+
+async function generateGuidance({ quiet = false } = {}) {
+    if (generatingGuidance) { if (!quiet) toast('info', '正在生成指导，稍等'); return false; }
+    const st = getState();
+    if (!st) return false;
+    if (!apiReady()) { if (!quiet) toast('warning', '还没配置总结模型'); return false; }
+    if (!st.worldDigest.trim()) { if (!quiet) toast('warning', '先解析世界书生成提要，指导要依据提要'); return false; }
+    generatingGuidance = true;
+    renderPanel();
+    const metaRef = getContext()?.chatMetadata;
+    try {
+        const guidance = await callChecked(buildGuidancePrompt(st.worldDigest, st.archive), GUIDANCE_HEADINGS, '剧情指导', 1200);
+        if (getContext()?.chatMetadata !== metaRef) return false;
+        st.guidance = guidance; // 新指导替换旧的，旧指导自动过期
+        await saveState();
+        refreshInjection();
+        if (!quiet) toast('success', '剧情指导已生成');
+        return true;
+    } catch (e) {
+        toast('warning', '生成剧情指导失败，已保留旧指导：' + (e?.message || e));
+        return false;
+    } finally {
+        generatingGuidance = false;
+        renderPanel();
+    }
 }
 
 /* ---------------- 面板 ---------------- */
@@ -381,6 +620,30 @@ function panelHtml() {
           <button id="stml_test" type="button">测试连接</button>
         </div>
       </fieldset>
+      <fieldset><legend>世界书与剧情指导</legend>
+        <div class="stml_hint">勾选要喂给本插件的世界书（按本聊天存，不影响酒馆自己的世界书触发）。</div>
+        <div id="stml_world_list" class="stml_world_list">正在读取世界书列表…</div>
+        <div class="stml_row">
+          <input id="stml_world_manual" type="text" placeholder="列表里没有？手动输入世界书名">
+          <button id="stml_world_add" type="button">添加</button>
+          <button id="stml_world_refresh" type="button">刷新列表</button>
+        </div>
+        <div class="stml_row">
+          <button id="stml_parse_world" type="button">解析世界书</button>
+        </div>
+        <label>世界书提要<textarea id="stml_digest" rows="8" placeholder="解析后提要会出现在这里，可手动修改。"></textarea></label>
+        <div class="stml_row">
+          <button id="stml_save_digest" type="button">保存提要修改</button>
+          <button id="stml_clear_digest" type="button" class="stml_danger">清空提要</button>
+        </div>
+        <label class="stml_check"><input id="stml_guidance_on" type="checkbox">启用剧情指导注入（软建议，你的输入优先；默认关）</label>
+        <label>剧情指导<textarea id="stml_guidance" rows="5" placeholder="每次总结后自动刷新，也可手动生成；可编辑，删除后不再注入。"></textarea></label>
+        <div class="stml_row">
+          <button id="stml_gen_guidance" type="button">生成指导</button>
+          <button id="stml_save_guidance" type="button">保存指导修改</button>
+          <button id="stml_delete_guidance" type="button" class="stml_danger">删除指导</button>
+        </div>
+      </fieldset>
       <fieldset><legend>设置</legend>
         <label class="stml_check"><input id="stml_auto" type="checkbox">自动总结</label>
         <label>每几楼总结一次<input id="stml_interval" type="number" min="1" max="200"></label>
@@ -388,6 +651,7 @@ function panelHtml() {
         <label>注入深度<input id="stml_depth" type="number" min="0" max="50"></label>
         <label class="stml_check"><input id="stml_hide" type="checkbox">隐藏已总结的旧楼层（省 token）</label>
         <label>保留最近几楼原文<input id="stml_keep" type="number" min="0" max="200"></label>
+        <label>剧情指导注入深度<input id="stml_guidance_depth" type="number" min="0" max="50"></label>
       </fieldset>
     </div></dialog>`;
 }
@@ -406,6 +670,45 @@ function renderPanel() {
     const ta = $('#stml_archive');
     if (document.activeElement !== ta) ta.value = st?.archive || '';
     $('#stml_summarize').disabled = summarizing;
+    const digestTa = $('#stml_digest');
+    if (digestTa && document.activeElement !== digestTa) digestTa.value = st?.worldDigest || '';
+    const guidanceTa = $('#stml_guidance');
+    if (guidanceTa && document.activeElement !== guidanceTa) guidanceTa.value = st?.guidance || '';
+    const guidanceOn = $('#stml_guidance_on');
+    if (guidanceOn) guidanceOn.checked = Boolean(st?.guidanceEnabled);
+    const parseBtn = $('#stml_parse_world');
+    if (parseBtn) { parseBtn.disabled = parsingWorld; parseBtn.textContent = parsingWorld ? '解析中…' : '解析世界书'; }
+    const genBtn = $('#stml_gen_guidance');
+    if (genBtn) { genBtn.disabled = generatingGuidance; genBtn.textContent = generatingGuidance ? '生成中…' : '生成指导'; }
+}
+
+/** 渲染世界书多选列表；已选但不在酒馆列表里的（手动添加）也显示。 */
+async function renderWorldList() {
+    const box = $('#stml_world_list');
+    if (!box) return;
+    const st = getState();
+    const selected = new Set(st?.worldBooks || []);
+    const names = await listWorldBookNames().catch(() => []);
+    const all = [...new Set([...names, ...selected])];
+    if (!all.length) {
+        box.innerHTML = '<span class="stml_hint">没读到酒馆的世界书列表（版本较旧？），请在下面手动输入世界书名添加。</span>';
+        return;
+    }
+    box.innerHTML = all.map((name) => `
+        <label class="stml_check stml_world_item">
+          <input type="checkbox" data-world="${esc(name)}" ${selected.has(name) ? 'checked' : ''}>${esc(name)}
+        </label>`).join('');
+    box.querySelectorAll('input[data-world]').forEach((input) => {
+        input.addEventListener('change', async () => {
+            const state = getState();
+            if (!state) return;
+            const name = input.dataset.world;
+            state.worldBooks = input.checked
+                ? [...new Set([...state.worldBooks, name])]
+                : state.worldBooks.filter((n) => n !== name);
+            await saveState();
+        });
+    });
 }
 
 function fillSettingsForm() {
@@ -418,6 +721,7 @@ function fillSettingsForm() {
     $('#stml_depth').value = settings.injectDepth;
     $('#stml_hide').checked = settings.hideEnabled;
     $('#stml_keep').value = settings.hideKeepRecent;
+    $('#stml_guidance_depth').value = settings.guidanceDepth;
 }
 
 function bindPanel() {
@@ -443,6 +747,61 @@ function bindPanel() {
     bind('#stml_depth', 'injectDepth', (v) => Math.max(0, Math.min(50, Number(v) || 0)), refreshInjection);
     bind('#stml_hide', 'hideEnabled', Boolean, async () => { applyHide(); await getContext()?.saveChat?.(); });
     bind('#stml_keep', 'hideKeepRecent', (v) => Math.max(0, Number(v) || 0), applyHide);
+    bind('#stml_guidance_depth', 'guidanceDepth', (v) => Math.max(0, Math.min(50, Number(v) || 0)), refreshInjection);
+
+    $('#stml_world_refresh').onclick = () => renderWorldList();
+    $('#stml_world_add').onclick = async () => {
+        const name = $('#stml_world_manual').value.trim();
+        const st = getState();
+        if (!name || !st) return;
+        st.worldBooks = [...new Set([...st.worldBooks, name])];
+        $('#stml_world_manual').value = '';
+        await saveState();
+        renderWorldList();
+    };
+    $('#stml_parse_world').onclick = () => parseWorldBooks();
+    $('#stml_save_digest').onclick = async () => {
+        const st = getState();
+        if (!st) return;
+        st.worldDigest = $('#stml_digest').value.trim();
+        await saveState();
+        toast('success', '提要已保存');
+    };
+    $('#stml_clear_digest').onclick = async () => {
+        if (!confirm('清空本聊天的世界书提要？世界书本身不受影响。')) return;
+        const st = getState();
+        if (!st) return;
+        st.worldDigest = '';
+        await saveState();
+        renderPanel();
+        toast('success', '提要已清空');
+    };
+    $('#stml_guidance_on').addEventListener('change', async (e) => {
+        const st = getState();
+        if (!st) return;
+        st.guidanceEnabled = e.target.checked;
+        await saveState();
+        refreshInjection();
+        if (st.guidanceEnabled && !st.guidance.trim()) toast('info', '指导已启用：点「生成指导」，或等下次总结后自动生成');
+    });
+    $('#stml_gen_guidance').onclick = () => generateGuidance();
+    $('#stml_save_guidance').onclick = async () => {
+        const st = getState();
+        if (!st) return;
+        st.guidance = $('#stml_guidance').value.trim();
+        await saveState();
+        refreshInjection();
+        toast('success', '指导已保存');
+    };
+    $('#stml_delete_guidance').onclick = async () => {
+        const st = getState();
+        if (!st) return;
+        st.guidance = '';
+        await saveState();
+        refreshInjection();
+        renderPanel();
+        toast('success', '指导已删除，不再注入（下次总结或手动生成会产生新的）');
+    };
 
     $('#stml_summarize').onclick = () => summarize({ manual: true });
     $('#stml_save_archive').onclick = async () => {
@@ -457,7 +816,14 @@ function bindPanel() {
     $('#stml_clear').onclick = async () => {
         if (!confirm('清空本聊天的档案和总结进度？聊天记录本身不受影响。')) return;
         const ctx = getContext();
-        if (ctx?.chatMetadata) ctx.chatMetadata[META_KEY] = { archive: '', summarizedUpTo: -1, fingerprints: [], updatedAt: 0 };
+        if (ctx?.chatMetadata) {
+            const old = getState();
+            ctx.chatMetadata[META_KEY] = {
+                archive: '', summarizedUpTo: -1, fingerprints: [], updatedAt: 0,
+                worldBooks: old?.worldBooks || [], worldDigest: old?.worldDigest || '',
+                guidance: '', guidanceEnabled: old?.guidanceEnabled || false,
+            };
+        }
         applyHide();
         await saveState();
         refreshInjection();
@@ -525,6 +891,7 @@ function openPanel() {
     }
     fillSettingsForm();
     renderPanel();
+    renderWorldList();
     const dlg = $('#stml_dialog');
     if (!dlg.open) dlg.showModal();
 }
@@ -568,7 +935,7 @@ function init() {
     refreshInjection();
     onEvents(['MESSAGE_RECEIVED'], () => { refreshInjection(); maybeAutoSummarize(); });
     onEvents(['GENERATION_STARTED', 'MESSAGE_SENT'], refreshInjection);
-    onEvents(['CHAT_CHANGED'], () => { warnedHistory = false; refreshInjection(); applyHide(); renderPanel(); });
+    onEvents(['CHAT_CHANGED'], () => { warnedHistory = false; refreshInjection(); applyHide(); renderPanel(); renderWorldList(); });
     onEvents(['MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED'], () => { renderPanel(); });
     console.log('[st-memory-lite] 已加载');
 }
