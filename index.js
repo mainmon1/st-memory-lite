@@ -6,7 +6,7 @@
 */
 
 export const EXT_ID = 'st-memory-lite';
-export const VERSION = '1.2.4';
+export const VERSION = '1.2.5';
 const META_KEY = 'st_memory_lite';
 const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
@@ -120,22 +120,56 @@ const isCountable = (m) => Boolean(m) &&!(m.is_system &&!m.extra?.[HIDE_MARKER])
 * 总结只吃新楼层，靠 summarizedUpTo + 指纹防重复、防历史变动。
 */
 export const SUMMARY_MAX_COUNT = 12;
-export const SUMMARY_MAX_CHARS = 8000;
-export function selectIncremental(chat, summarizedUpTo, { maxCount = SUMMARY_MAX_COUNT, maxChars = SUMMARY_MAX_CHARS} = {}) {
+export const SUMMARY_MAX_CHARS = 2500;
+export const ADAPTIVE_CHAR_STEPS = [2500, 1500, 800];
+/** HTTP 400 且错误提到 token/超限/过长：可缩小输入重试。 */
+export function isTokenLimitError(err) {
+const text = `${err?.message || ''} ${err?.detail || ''}`;
+return Number(err?.status) === 400 && /token|exceed|too long|context|length|maximum/i.test(text);
+}
+/** 当前字数上限的下一档；已到最小档返回 0。 */
+export function nextAdaptiveChars(current) {
+const steps = ADAPTIVE_CHAR_STEPS.filter((n) => n < current);
+return steps.length ? steps[0] : 0;
+}
+/** 总预算含档案+模板：新对话可用字数 = 总上限 - 提示词固定开销，保底 200。 */
+export function chunkCharsForBudget(totalLimit, overheadChars) {
+return Math.max(200, Number(totalLimit) - Math.max(0, Number(overheadChars) || 0));
+}
+/**
+* partial={index,offset} 表示该楼已总结到清洗文本的 offset 处（单楼超长分段）。
+* 返回 nextPartial 表示本段末尾楼层未吃完，下段从 offset 继续，不丢楼层。
+*/
+export function selectIncremental(chat, summarizedUpTo, { maxCount = SUMMARY_MAX_COUNT, maxChars = SUMMARY_MAX_CHARS, partial = null} = {}) {
 const indices = [];
 const lines = [];
 let chars = 0;
+let nextPartial = null;
+let lastIndex = summarizedUpTo;
 for (let i = Math.max(0, summarizedUpTo + 1); i < (chat?.length || 0); i++) {
 const m = chat[i];
-if (!isCountable(m)) continue;
-const body = cleanText(m.mes);
-if (!body) { indices.push(i); continue;}
-if (indices.length >= maxCount || (chars + body.length > maxChars && lines.length)) break;
+if (!isCountable(m)) { if (!lines.length && !nextPartial) lastIndex = i; continue; }
+const full = cleanText(m.mes);
+const offset = partial && partial.index === i ? Math.min(Math.max(0, Number(partial.offset) || 0), full.length) : 0;
+const body = full.slice(offset);
+if (!body) { indices.push(i); lastIndex = i; continue; }
+if (indices.length >= maxCount) break;
+const budget = maxChars - chars;
+if (body.length > budget) {
+if (lines.length) break;
+const note = '…（本楼过长，已截断，剩余下段继续）';
+const take = Math.max(1, budget - note.length);
 indices.push(i);
+lines.push(`${m.is_user? '用户': (m.name || '角色')}：${body.slice(0, take)}${note}`);
+nextPartial = { index: i, offset: offset + take };
+break;
+}
+indices.push(i);
+lastIndex = i;
 chars += body.length;
 lines.push(`${m.is_user? '用户': (m.name || '角色')}：${body}`);
 }
-return { indices, text: lines.join('\n\n'), lastIndex: indices.length? indices[indices.length - 1]: summarizedUpTo};
+return { indices, text: lines.join('\n\n'), lastIndex, nextPartial, truncated: Boolean(nextPartial)};
 }
 
 /** 距上次总结还有多少条可计数消息。 */
@@ -146,13 +180,19 @@ return n;
 }
 
 /** 最近 N 条可计数消息的清洗文本（选条目时给模型看当前场景）。 */
-export function recentCleanText(chat, count = 6) {
+export function recentCleanText(chat, count = 6, maxChars = 800) {
 const lines = [];
+let chars = 0;
 for (let i = (chat?.length || 0) - 1; i >= 0 && lines.length < count; i--) {
 const m = chat[i];
 if (!isCountable(m)) continue;
-const body = cleanText(m.mes);
-if (body) lines.unshift(`${m.is_user? '用户': (m.name || '角色')}：${body}`);
+let body = cleanText(m.mes);
+if (!body) continue;
+const budget = maxChars - chars;
+if (budget <= 0) break;
+if (body.length > budget) body = body.slice(0, Math.max(1, budget - 1)) + '…';
+chars += body.length;
+lines.unshift(`${m.is_user? '用户': (m.name || '角色')}：${body}`);
 }
 return lines.join('\n\n');
 }
@@ -526,23 +566,22 @@ return `接口拉到 ${fetchedCount} 个模型，但下拉里只有 ${optionCoun
 return '';
 }
 
-/* ---------------- 轮次计数 / 失败冷却 / 续跑决策（纯逻辑） ---------------- */
+/* ---------------- 轮次计数 / 提示节流 / 续跑决策（纯逻辑） ---------------- */
 
-/** 自动流水线失败后的冷却时长：冷却期内不再自动重试，手动运行不受限。 */
+/** 同类失败提示节流时长：只防 toast 刷屏，不阻止流水线运行。 */
 export const FAIL_COOLDOWN_MS = 5 * 60 * 1000;
 
-/** failedAt 为最近一次失败时间戳；冷却期内自动运行直接跳过。 */
+/** 节流判断：上次提示在窗口内则本次不重复弹 toast。 */
 export function isInCooldown(failedAt, now = Date.now(), cooldownMs = FAIL_COOLDOWN_MS) {
 return Boolean(failedAt) && now - failedAt < cooldownMs;
 }
 
 /**
-* 是否该自动跑流水线：1 轮 = 一轮 AI 回复，roundsSinceRun 是上次成功后
-* 累计的 AI 回复轮数。失败时计数不清零，但冷却期内不跑，防刷屏。
+* 是否该自动跑流水线：1 轮 = 一轮 AI 回复。失败不设冷却，
+* 下轮回复照常跑；失败不续跑已由 shouldContinueBacklog 保证不刷屏。
 */
 export function shouldRunPipeline({ autoEnabled, running, roundsSinceRun, intervalRounds, failedAt, now = Date.now()} = {}) {
 if (!autoEnabled || running) return false;
-if (isInCooldown(failedAt, now)) return false;
 return (Number(roundsSinceRun) || 0) >= Math.max(1, Number(intervalRounds) || 2);
 }
 
@@ -616,7 +655,6 @@ let pipelineRunning = false;
 let indexBuilding = false;
 let warnedNoConfig = false;
 let warnedHistory = false;
-let lastFailAt = 0;
 let pipelineCtrl = null;
 let indexCtrl = null;
 const failToastAt = new Map();
@@ -705,6 +743,7 @@ function getState() {
     if (!Array.isArray(st.triggers)) st.triggers = [];
     if (!st.tagCache || typeof st.tagCache !== 'object') st.tagCache = {};
     if (typeof st.roundsSinceRun !== 'number') st.roundsSinceRun = 0;
+    if (!st.partial || typeof st.partial !== 'object' || typeof st.partial.index !== 'number') st.partial = null;
     if (typeof st.takeoverEnabled !== 'boolean') {
         // 旧版开过剧情指导的聊天，迁移为接管开；新聊天默认关
         st.takeoverEnabled = st.guidanceEnabled === true;
@@ -1040,12 +1079,35 @@ function applySelection(st, parsed, index) {
 }
 
 /**
+* 自适应总结调用：总输入（档案+模板+新对话）按 2500→1500→800 降级。
+* 每档按预算重选 chunk（单楼超长截断+partial 续吃）；token 超限才降级，其他错误直接抛。
+*/
+async function adaptiveSummaryCall({ chat, st, overheadChars, call, onChunk }) {
+    let limit = ADAPTIVE_CHAR_STEPS[0];
+    for (;;) {
+        const chunk = selectIncremental(chat, st.summarizedUpTo, {
+            maxChars: chunkCharsForBudget(limit, overheadChars), partial: st.partial,
+        });
+        onChunk?.(chunk, limit);
+        try {
+            const value = await call(chunk);
+            return { value, chunk };
+        } catch (e) {
+            const next = isTokenLimitError(e) ? nextAdaptiveChars(limit) : 0;
+            if (!next) throw e;
+            limit = next;
+            setActivity('pipeline', `输入超限，缩小到 ${limit} 字重试`);
+        }
+    }
+}
+
+/**
  * 后台流水线：总结档案 + 选触发条目 + 剧情指导。
  * 模式 B（默认）：先总结并落盘，再选条目+指导——第二步失败档案也已更新，触发/指导沿用旧值。
  * 模式 A：一次调用全干；档案不合格重试一次仍不合格则全保留不推进，
  * 档案合格则接受档案，触发/指导哪部分合格接受哪部分，不合格沿用旧值。
  * 接管关或没选书：只总结。无新楼层但接管开：只重选条目+指导。
- * 失败/取消进入 5 分钟冷却、轮次不清零、绝不自动续跑；手动运行不受冷却限制。
+ * 失败/取消不设冷却、轮次不清零、绝不自动续跑；下轮回复照常自动跑。
  */
 async function runPipeline({ manual = false, continuation = false, segment = 1 } = {}) {
     if (pipelineRunning || indexBuilding) { if (manual) toast('info', '流水线正在运行，稍等'); return false; }
@@ -1065,13 +1127,14 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
         renderPanel();
         return false;
     }
-    const chunk = selectIncremental(chat, st.summarizedUpTo);
+    let chunk = selectIncremental(chat, st.summarizedUpTo, { partial: st.partial });
     if (!chunk.text && chunk.indices.length) {
         // 新楼层全是空内容：没什么可总结，直接推进进度，免得反复处理
         st.summarizedUpTo = chunk.lastIndex;
         for (let i = 0; i <= chunk.lastIndex; i++) {
             st.fingerprints[i] = isCountable(chat[i]) ? fingerprint(chat[i]?.mes) : null;
         }
+        st.partial = null;
         saveState();
     }
     const takeover = st.takeoverEnabled && st.worldBooks.length > 0;
@@ -1087,7 +1150,7 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
     const metaRef = ctx.chatMetadata;
     const roundsAtStart = continuation ? 0 : st.roundsSinceRun;
     const pendingBefore = pendingCount(chat, st.summarizedUpTo);
-    const chunkCapped = pendingBefore > chunk.indices.length;
+    let chunkCapped = pendingBefore > chunk.indices.length || Boolean(chunk.nextPartial);
     let success = false;
     let archiveUpdated = false;
     try {
@@ -1120,18 +1183,27 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
         let partialWarning = '';
 
         if (doSelect && chunk.text && settings.pipelineMode === 'A') {
-            // 模式 A：一次调用全干
-            setActivity('pipeline', formatSummaryStage(chunk, segment, Math.max(0, pendingBefore - chunk.indices.length)) + '（模式A含选条目+指导）');
-            const prompt = buildCombinedPrompt({
-                catalog: formatCatalog(index, st.tagCache), oldArchive: st.archive, newText: chunk.text,
+            // 模式 A：一次调用全干（总输入自适应降级）
+            const catalog = formatCatalog(index, st.tagCache);
+            const overhead = buildCombinedPrompt({ catalog, oldArchive: st.archive, newText: '' }).length;
+            const adapted = await adaptiveSummaryCall({
+                chat, st, overheadChars: overhead,
+                onChunk: (c) => { chunk = c; chunkCapped = pendingBefore > c.indices.length || Boolean(c.nextPartial); },
+                call: async (c) => {
+                    setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)) + '（模式A含选条目+指导）');
+                    const prompt = buildCombinedPrompt({ catalog, oldArchive: st.archive, newText: c.text });
+                    let p = parseCombinedOutput(await callModelRaw(prompt, 2400, ctrl.signal), validIds);
+                    if (!p.archiveOk) {
+                        setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)) + '，档案部分不合格重新等待');
+                        p = parseCombinedOutput(await callModelRaw(prompt
+                            + '\n\n注意：上次输出档案部分缺少必需标题。这次必须完整输出六个档案标题、【触发条目】行和三栏指导。',
+                            2400, ctrl.signal), validIds);
+                    }
+                    return p;
+                },
             });
-            let parsed = parseCombinedOutput(await callModelRaw(prompt, 2400, ctrl.signal), validIds);
-            if (!parsed.archiveOk) {
-                setActivity('pipeline', formatSummaryStage(chunk, segment, Math.max(0, pendingBefore - chunk.indices.length)) + '，档案部分不合格重新等待');
-                parsed = parseCombinedOutput(await callModelRaw(prompt
-                    + '\n\n注意：上次输出档案部分缺少必需标题。这次必须完整输出六个档案标题、【触发条目】行和三栏指导。',
-                    2400, ctrl.signal), validIds);
-            }
+            chunk = adapted.chunk;
+            let parsed = adapted.value;
             if (!parsed.archiveOk) throw new Error('总结结果缺少档案标题，已保留原有档案和进度');
             if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
             st.archive = parsed.archive;
@@ -1145,14 +1217,24 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
         } else {
             // 模式 B / 只总结 / 无新楼层只重选：先总结落盘，再选条目+指导
             if (chunk.text) {
-                setActivity('pipeline', formatSummaryStage(chunk, segment, Math.max(0, pendingBefore - chunk.indices.length)));
-                const result = await callChecked(buildPrompt(st.archive, chunk.text), HEADINGS, '总结结果', undefined, ctrl.signal,
-                    () => setActivity('pipeline', formatSummaryStage(chunk, segment, Math.max(0, pendingBefore - chunk.indices.length)) + '，缺标题重新等待'));
+                const overhead = buildPrompt(st.archive, '').length;
+                const adapted = await adaptiveSummaryCall({
+                    chat, st, overheadChars: overhead,
+                    onChunk: (c) => { chunk = c; chunkCapped = pendingBefore > c.indices.length || Boolean(c.nextPartial); },
+                    call: (c) => {
+                        setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)));
+                        return callChecked(buildPrompt(st.archive, c.text), HEADINGS, '总结结果', undefined, ctrl.signal,
+                            () => setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)) + '，缺标题重新等待'));
+                    },
+                });
+                chunk = adapted.chunk;
+                const result = adapted.value;
                 if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
                 st.archive = result;
                 archiveUpdated = true;
                 // 先推进进度落盘：后面选条目失败/取消，档案也不丢
                 st.summarizedUpTo = chunk.lastIndex;
+                st.partial = chunk.nextPartial;
                 for (let i = 0; i <= chunk.lastIndex; i++) {
                     st.fingerprints[i] = isCountable(chat[i]) ? fingerprint(chat[i]?.mes) : null;
                 }
@@ -1179,7 +1261,7 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
                 }
                 if (getContext()?.chatMetadata !== metaRef) return false;
                 if (!parsed.triggersOk && !parsed.guidanceOk) {
-                    // 沿用上一轮触发与指导；按失败处理进冷却，防每轮重复花钱重试
+                    // 沿用上一轮触发与指导；按失败处理，下轮回复再试
                     throw new Error('选条目结果无有效编号且指导不合格，已沿用上一轮触发与指导');
                 }
                 const accepted = applySelection(st, parsed, index);
@@ -1193,6 +1275,7 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
 
         if (archiveUpdated && settings.pipelineMode === 'A' && doSelect && chunk.text) {
             st.summarizedUpTo = chunk.lastIndex;
+            st.partial = chunk.nextPartial;
             for (let i = 0; i <= chunk.lastIndex; i++) {
                 st.fingerprints[i] = isCountable(chat[i]) ? fingerprint(chat[i]?.mes) : null;
             }
@@ -1206,10 +1289,9 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
         applyHide();
         success = true;
         clearFailure('pipeline');
-        lastFailAt = 0;
         failToastAt.delete('pipeline');
         const parts = [];
-        if (archiveUpdated) parts.push(`档案更新到第 ${chunk.lastIndex + 1} 楼`);
+        if (archiveUpdated) parts.push(chunk.nextPartial ? `档案更新到第 ${chunk.nextPartial.index + 1} 楼（本楼分段中）` : `档案更新到第 ${chunk.lastIndex + 1} 楼`);
         if (doSelect) parts.push(`本轮触发 ${resolveTriggers(index, st.triggers).length} 条`);
         toast('success', '流水线完成：' + (parts.join('，') || '已刷新'));
         if (partialWarning) {
@@ -1218,7 +1300,6 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
         }
         return true;
     } catch (e) {
-        lastFailAt = Date.now(); // 失败/取消都进冷却：绝不自动续跑，手动不受限
         if (isAbortError(e, ctrl)) {
             const msg = archiveUpdated ? '已取消（档案已更新，触发与指导沿用上一轮）' : '已取消，档案和进度未改动';
             noteFailure('pipeline', '流水线', msg);
@@ -1227,7 +1308,7 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
             const msg = describeApiError(e);
             noteFailure('pipeline', '流水线', msg);
             failToast('pipeline', 'error',
-                `流水线失败${archiveUpdated ? '（档案已更新）' : '，进度未推进'}，5 分钟内不再自动重试（可手动点「立即运行流水线」）：` + msg);
+                `流水线失败${archiveUpdated ? '（档案已更新）' : '，进度未推进'}，下轮回复会自动再试（也可手动点「立即运行流水线」）：` + msg);
         }
         return false;
     } finally {
@@ -1237,13 +1318,13 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
         renderPanel();
         // 积压续跑只在本次成功且增量被截断时触发；失败绝不续跑
         const pending = pendingCount(getContext()?.chat || [], getState()?.summarizedUpTo ?? -1);
-        if (archiveUpdated && shouldContinueBacklog(success, pending, chunkCapped)) {
+        if (archiveUpdated && shouldContinueBacklog(success, Math.max(pending, chunk.nextPartial ? 1 : 0), chunkCapped)) {
             setTimeout(() => runPipeline({ continuation: true, segment: segment + 1 }), 500);
         }
     }
 }
 
-/** AI 回复一轮：轮次 +1，够间隔且不在冷却就自动跑流水线。 */
+/** AI 回复一轮：轮次 +1，够间隔就自动跑流水线（失败无冷却）。 */
 function onAiReply(mesId) {
     const st = getState();
     const chat = getContext()?.chat;
@@ -1255,7 +1336,7 @@ function onAiReply(mesId) {
     refreshInjection();
     if (shouldRunPipeline({
         autoEnabled: settings.autoEnabled, running: pipelineRunning || indexBuilding,
-        roundsSinceRun: st.roundsSinceRun, intervalRounds: settings.intervalRounds, failedAt: lastFailAt,
+        roundsSinceRun: st.roundsSinceRun, intervalRounds: settings.intervalRounds,
     })) runPipeline();
     renderPanel();
 }
