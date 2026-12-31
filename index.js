@@ -1,12 +1,12 @@
 /**
-* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.2.4）
+* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.2.6）
 * 后台流水线：AI 回复后按轮次自动运行，做三件事——总结档案、
 * 从接管的世界书索引里选本轮触发条目（强/中/弱）、生成剧情指导。
 * 全部走单独配置的便宜模型；未配置时绝不使用当前聊天模型。
 */
 
 export const EXT_ID = 'st-memory-lite';
-export const VERSION = '1.2.5';
+export const VERSION = '1.2.6';
 const META_KEY = 'st_memory_lite';
 const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
@@ -33,6 +33,8 @@ constantWeight: 'strong', // 常驻条目强制权重下限：strong/medium/weak
 injectEnabled: true, injectDepth: 2,
 hideEnabled: false, hideKeepRecent: 12,
 guidanceDepth: 1,
+summaryChunkChars: 12000, // 单段总结总输入上限（字）：模型吃得下就一次多吃，超限自动降档
+learnedChunkLimits: {}, // 按模型名记上次成功档位，下次直接用该档不再先撞 400
 };
 
 /**
@@ -52,6 +54,8 @@ s.intervalChoice = saved?.intervalChoice === 'custom'
 delete s.interval;
 if (!['A', 'B'].includes(s.pipelineMode)) s.pipelineMode = 'B';
 if (![...WEIGHTS, 'none'].includes(s.constantWeight)) s.constantWeight = 'strong';
+s.summaryChunkChars = clampChunkChars(s.summaryChunkChars);
+s.learnedChunkLimits = sanitizeLearnedChunkLimits(s.learnedChunkLimits);
 return s;
 }
 
@@ -71,16 +75,97 @@ t = t.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').repla
 return t.replace(/[ \t]+/g, ' ').replace(/\x20?\n\x20?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-/** 标题齐全且顺序正确才算合格。 */
-export function validateHeadings(text, headings) {
+/** 标题别名：弱模型常把标题写成近义词，能认就认。 */
+export const HEADING_ALIASES = {
+'当前剧情': ['当前剧情', '剧情进展', '当前进展', '剧情现状'],
+'关键事件链': ['关键事件链', '事件链', '关键事件', '重要事件'],
+'人物关系': ['人物关系', '角色关系', '人物关系网'],
+'内心状态': ['内心状态', '心理状态', '内心想法'],
+'心理变化及原因': ['心理变化及原因', '心理变化', '心理转变及原因', '心理转变'],
+'未决事项': ['未决事项', '未决问题', '待解决事项', '伏笔与未决'],
+'接下来往哪走': ['接下来往哪走', '剧情走向', '下一步走向'],
+'不能怎么写': ['不能怎么写', '写作红线', '注意事项'],
+'突出什么': ['突出什么', '重点突出', '突出重点'],
+};
+const headingCore = (h) => String(h).replace(/^[【\[]|[】\]]$/g, '');
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/**
+* 宽容找标题：带括号、粗体、井号、冒号、单独一行、别名都认。
+* 返回 [{heading,start,end}] 按出现顺序。
+*/
+export function findHeadingMatches(text, headings) {
 const t = String(text?? '');
-let pos = -1;
+const matches = [];
 for (const h of headings) {
-const i = t.indexOf(h, pos + 1);
-if (i < 0) return { ok: false, missing: h};
-pos = i;
+const aliases = HEADING_ALIASES[headingCore(h)] || [headingCore(h)];
+for (const alias of aliases) {
+const a = escapeRegExp(alias);
+// 装饰版：带括号/粗体/井号/列表标记，核心后可跟冒号
+const decorated = new RegExp(
+'(^|\\n)[ \\t]*(?:#{1,6}[ \\t]*)?(?:[-*+][ \\t]*)?(?:\\d+[.、)][ \\t]*)?'
++ '(?:(?:\\*\\*|__)[ \\t]*)?[【\\[(（《][ \\t]*(?:\\*\\*|__)?' + a + '(?:\\*\\*|__)?[ \\t]*[】\\])）》][ \\t]*(?:\\*\\*|__)?[ \\t]*[:：]?'
++ '|(^|\\n)[ \\t]*(?:#{1,6}[ \\t]+|[-*+][ \\t]+|\\d+[.、)][ \\t]*)(?:\\*\\*|__)?' + a + '(?:\\*\\*|__)?[ \\t]*[:：]?'
++ '|(^|\\n)[ \\t]*(?:\\*\\*|__)' + a + '(?:\\*\\*|__)[ \\t]*[:：]?'
++ '|(^|\\n)[ \\t]*' + a + '[ \\t]*[:：]'
++ '|(^|\\n)[ \\t]*' + a + '[ \\t]*(?=\\n|$)',
+'g');
+let m;
+while ((m = decorated.exec(t)) !== null) {
+matches.push({ heading: h, start: m.index + (m[1] || m[2] || m[3] || m[4] || m[5] ? 1 : 0), end: m.index + m[0].length });
+if (m[0].length === 0) decorated.lastIndex++;
 }
-return { ok: true};
+}
+}
+matches.sort((x, y) => x.start - y.start || y.end - x.end);
+// 去掉重叠命中（同一位置别名重复命中）
+const out = [];
+for (const m of matches) {
+if (out.length && m.start < out[out.length - 1].end) continue;
+out.push(m);
+}
+return out;
+}
+/** 按标题切段：{sections:{标题:内容}, found:[有内容的标题], missing:[缺失或空段]}。重复标题取最长一段。 */
+export function parseHeadedSections(text, headings) {
+const t = stripFences(text);
+const matches = findHeadingMatches(t, headings);
+const sections = {};
+for (let i = 0; i < matches.length; i++) {
+const content = t.slice(matches[i].end, i + 1 < matches.length ? matches[i + 1].start : t.length)
+.replace(/^[ \\t]*[:：][ \\t]*/, '').trim();
+if (!sections[matches[i].heading] || content.length > sections[matches[i].heading].length) {
+sections[matches[i].heading] = content;
+}
+}
+const found = headings.filter((h) => sections[h]?.trim());
+const missing = headings.filter((h) => !sections[h]?.trim());
+return { sections, found, missing };
+}
+/**
+* 旧段保护合并：新结果缺哪段就用旧档案对应段补齐，实在没有填「（暂无）」，
+* 按标准标题顺序重组。至少认出一段才算 ok；六段全缺才失败。
+*/
+export function mergeHeadedSections(newText, oldText, headings) {
+const fresh = parseHeadedSections(newText, headings);
+const old = parseHeadedSections(oldText, headings);
+const filledFromOld = [];
+const parts = headings.map((h) => {
+let content = fresh.sections[h]?.trim();
+if (!content) {
+content = old.sections[h]?.trim() || '（暂无）';
+if (old.sections[h]?.trim()) filledFromOld.push(h);
+}
+return h + '\n' + content;
+});
+return { text: parts.join('\n\n'), ok: fresh.found.length > 0, found: fresh.found, missing: fresh.missing, filledFromOld };
+}
+export const repairArchive = (newText, oldArchive) => mergeHeadedSections(newText, oldArchive, HEADINGS);
+export const repairGuidance = (newText, oldGuidance) => mergeHeadedSections(newText, oldGuidance, GUIDANCE_HEADINGS);
+
+/** 标题齐全（宽容识别，顺序不限）才算完整。 */
+export function validateHeadings(text, headings) {
+const { missing } = parseHeadedSections(text, headings);
+return missing.length ? { ok: false, missing: missing[0] } : { ok: true };
 }
 
 export const validateArchive = (text) => validateHeadings(text, HEADINGS);
@@ -88,10 +173,9 @@ export const validateGuidance = (text) => validateHeadings(text, GUIDANCE_HEADIN
 
 /** 去掉模型可能带的代码围栏和首个标题前废话。 */
 export function normalizeHeaded(text, headings) {
-let t = String(text?? '').trim();
-t = t.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/, '').trim();
-const i = t.indexOf(headings[0]);
-if (i > 0) t = t.slice(i).trim();
+let t = stripFences(text);
+const matches = findHeadingMatches(t, headings);
+if (matches.length && matches[0].start > 0) t = t.slice(matches[0].start).trim();
 return t;
 }
 
@@ -119,17 +203,49 @@ const isCountable = (m) => Boolean(m) &&!(m.is_system &&!m.extra?.[HIDE_MARKER])
 * 选取增量楼层：summarizedUpTo 之后的可计数消息，最多 maxCount 条、maxChars 字。
 * 总结只吃新楼层，靠 summarizedUpTo + 指纹防重复、防历史变动。
 */
-export const SUMMARY_MAX_COUNT = 12;
-export const SUMMARY_MAX_CHARS = 2500;
-export const ADAPTIVE_CHAR_STEPS = [2500, 1500, 800];
+export const SUMMARY_MAX_COUNT = 100; // 楼数基本不设限，由字数上限决定一段吃多少，少调用省用量
+export const SUMMARY_MAX_CHARS = 12000;
+export const ADAPTIVE_CHAR_STEPS = [6000, 3000, 1500, 800];
+/** 单段上限钳制：800–60000 字，非法值回默认 12000。 */
+export function clampChunkChars(v) {
+const n = Math.floor(Number(v));
+if (!Number.isFinite(n) || n <= 0) return SUMMARY_MAX_CHARS;
+return Math.max(800, Math.min(60000, n));
+}
+/** 降级阶梯：设定值起，只降不升、去重。设定 12000 → [12000,6000,3000,1500,800]；设定 2000 → [2000,1500,800]。 */
+export function adaptiveSteps(setting) {
+const start = clampChunkChars(setting);
+return [start, ...ADAPTIVE_CHAR_STEPS.filter((n) => n < start)];
+}
+/** 清洗持久化的成功档位表：只留 800–60000 的数字。 */
+export function sanitizeLearnedChunkLimits(obj) {
+const out = {};
+if (obj && typeof obj === 'object') {
+for (const [k, v] of Object.entries(obj)) {
+const n = Math.floor(Number(v));
+if (k && Number.isFinite(n) && n >= 800 && n <= 60000) out[k] = n;
+}
+}
+return out;
+}
+/**
+* 本次起始档位：该模型记过成功档且不超过当前设定就直接用它（不再先撞 400）；
+* 没记过/换了模型/设定调小了，用设定值。
+*/
+export function effectiveChunkLimit(settingsLike) {
+const setting = clampChunkChars(settingsLike?.summaryChunkChars);
+const learned = Math.floor(Number(settingsLike?.learnedChunkLimits?.[settingsLike?.model?.trim()]));
+if (Number.isFinite(learned) && learned >= 800 && learned <= setting) return learned;
+return setting;
+}
 /** HTTP 400 且错误提到 token/超限/过长：可缩小输入重试。 */
 export function isTokenLimitError(err) {
 const text = `${err?.message || ''} ${err?.detail || ''}`;
 return Number(err?.status) === 400 && /token|exceed|too long|context|length|maximum/i.test(text);
 }
 /** 当前字数上限的下一档；已到最小档返回 0。 */
-export function nextAdaptiveChars(current) {
-const steps = ADAPTIVE_CHAR_STEPS.filter((n) => n < current);
+export function nextAdaptiveChars(current, setting = SUMMARY_MAX_CHARS) {
+const steps = adaptiveSteps(setting).filter((n) => n < current);
 return steps.length ? steps[0] : 0;
 }
 /** 总预算含档案+模板：新对话可用字数 = 总上限 - 提示词固定开销，保底 200。 */
@@ -374,33 +490,40 @@ return sortTriggers([...best.entries()].map(([id, weight]) => ({ id, weight})));
 }
 
 /** 从选条目输出里拆触发清单 + 三栏指导，各自独立校验。 */
-export function parseSelectionOutput(text, validIds) {
+export function parseSelectionOutput(text, validIds, oldGuidance = '') {
 const t = stripFences(text);
 const triggers = parseTriggerList(t, validIds);
+const gMatches = findHeadingMatches(t, GUIDANCE_HEADINGS);
 let guidance = '';
-const gAt = t.indexOf(GUIDANCE_HEADINGS[0]);
-if (gAt >= 0) {
-guidance = t.slice(gAt)
+let guidanceOk = false;
+if (gMatches.length) {
+const raw = t.slice(gMatches[0].start)
 .replace(new RegExp(TRIGGER_HEADING.replace(/[]/g, '\\$&') + '[^\\n]*'), '')
 .trim();
+const repaired = repairGuidance(raw, oldGuidance);
+guidanceOk = repaired.ok;
+guidance = repaired.ok ? repaired.text : '';
 }
-return { triggers, triggersOk: triggers.length > 0, guidance, guidanceOk: validateGuidance(guidance).ok};
+return { triggers, triggersOk: triggers.length > 0, guidance, guidanceOk };
 }
 
 /**
 * 模式 A 合并输出解析：六标题档案 + 【触发条目】行 + 三栏指导。
 * 三部分独立校验，调用方决定部分接受策略（档案合格先接受，触发/指导不合格沿用旧值）。
 */
-export function parseCombinedOutput(text, validIds) {
+export function parseCombinedOutput(text, validIds, oldArchive = '', oldGuidance = '') {
 const t = stripFences(text);
-const aAt = t.indexOf(HEADINGS[0]);
+const aMatches = findHeadingMatches(t, HEADINGS);
+const aAt = aMatches.length ? aMatches[0].start : -1;
 const trigAt = t.indexOf(TRIGGER_HEADING);
-const gAt = t.indexOf(GUIDANCE_HEADINGS[0]);
-const archiveEnd = [trigAt, gAt].filter((i) => i > aAt).sort((x, y) => x - y)[0]?? t.length;
-const archive = aAt >= 0? t.slice(aAt, archiveEnd).trim(): '';
+const gMatches = findHeadingMatches(t, GUIDANCE_HEADINGS);
+const gAt = gMatches.length ? gMatches[0].start : -1;
+const archiveEnd = [trigAt, gAt].filter((i) => i > aAt).sort((x, y) => x - y)[0] ?? t.length;
+const rawArchive = aAt >= 0 ? t.slice(aAt, archiveEnd).trim() : '';
+const repaired = repairArchive(rawArchive, oldArchive);
 const rest = t.slice(Math.min(...[trigAt, gAt].filter((i) => i >= 0), t.length));
-const sel = parseSelectionOutput(rest, validIds);
-return { archive, archiveOk: validateArchive(archive).ok,...sel};
+const sel = parseSelectionOutput(rest, validIds, oldGuidance);
+return { archive: repaired.ok ? repaired.text : '', archiveOk: repaired.ok, archiveMissing: repaired.missing, archiveFilled: repaired.filledFromOld, ...sel };
 }
 
 /** 常驻条目权重下限：模型没选也加入，选了但低于下限则抬到下限；none 表示不强制。 */
@@ -856,17 +979,21 @@ async function callModel(prompt, headings, maxTokens = 1600, signal) {
     return normalizeHeaded(await callModelRaw(prompt, maxTokens, signal), headings);
 }
 
-/** 调模型并轻校验标题，缺失带纠正提示重试一次；仍不合格抛错，调用方保留旧值。 */
-async function callChecked(prompt, headings, label, maxTokens, signal, onRetry) {
+/**
+ * 调模型并宽容解析标题：认出至少一段就接受，缺段用旧内容对应段补齐继续推进，不整段作废；
+ * 一段都认不出才带纠正提示重试一次，仍全缺才抛错保留旧值。
+ */
+async function callChecked(prompt, headings, label, maxTokens, signal, onRetry, oldText = '') {
     let result = await callModel(prompt, headings, maxTokens, signal);
-    if (!validateHeadings(result, headings).ok) {
+    let repaired = mergeHeadedSections(result, oldText, headings);
+    if (!repaired.ok) {
         onRetry?.();
         result = await callModel(prompt
-            + `\n\n注意：上次输出缺少必需标题。这次必须完整输出全部标题段落：${headings.join(' ')}`, headings, maxTokens, signal);
+            + `\n\n注意：上次输出没有可识别的标题段落。这次必须按标题分段输出：${headings.join(' ')}`, headings, maxTokens, signal);
+        repaired = mergeHeadedSections(result, oldText, headings);
     }
-    const check = validateHeadings(result, headings);
-    if (!check.ok) throw new Error(`${label}缺少标题 ${check.missing}，已保留原有内容`);
-    return result;
+    if (!repaired.ok) throw new Error(`${label}没有任何可识别的标题段落，已保留原有内容`);
+    return repaired.text;
 }
 
 /* ---------------- 隐藏已总结楼层 ---------------- */
@@ -1079,11 +1206,12 @@ function applySelection(st, parsed, index) {
 }
 
 /**
-* 自适应总结调用：总输入（档案+模板+新对话）按 2500→1500→800 降级。
+* 自适应总结调用：总输入（档案+模板+新对话）从设定上限起降级（默认 12000→6000→3000→1500→800）。
+* 起始档优先用该模型上次成功档位，避免每次先撞 400；成功后把档位按模型名持久化。
 * 每档按预算重选 chunk（单楼超长截断+partial 续吃）；token 超限才降级，其他错误直接抛。
 */
 async function adaptiveSummaryCall({ chat, st, overheadChars, call, onChunk }) {
-    let limit = ADAPTIVE_CHAR_STEPS[0];
+    let limit = effectiveChunkLimit(settings);
     for (;;) {
         const chunk = selectIncremental(chat, st.summarizedUpTo, {
             maxChars: chunkCharsForBudget(limit, overheadChars), partial: st.partial,
@@ -1091,9 +1219,16 @@ async function adaptiveSummaryCall({ chat, st, overheadChars, call, onChunk }) {
         onChunk?.(chunk, limit);
         try {
             const value = await call(chunk);
+            const modelName = settings.model?.trim();
+            if (modelName && settings.learnedChunkLimits[modelName] !== limit) {
+                settings.learnedChunkLimits = { ...settings.learnedChunkLimits, [modelName]: limit };
+                saveSettings();
+            }
             return { value, chunk };
         } catch (e) {
-            const next = isTokenLimitError(e) ? nextAdaptiveChars(limit) : 0;
+            // 按实际输入长度降档：实际只有 5238 字时从 12000 直接降到 3000，不在 6000 档原样重发浪费一次调用
+            const actual = overheadChars + chunk.text.length;
+            const next = isTokenLimitError(e) ? nextAdaptiveChars(Math.min(limit, actual), settings.summaryChunkChars) : 0;
             if (!next) throw e;
             limit = next;
             setActivity('pipeline', `输入超限，缩小到 ${limit} 字重试`);
@@ -1127,7 +1262,7 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
         renderPanel();
         return false;
     }
-    let chunk = selectIncremental(chat, st.summarizedUpTo, { partial: st.partial });
+    let chunk = selectIncremental(chat, st.summarizedUpTo, { maxChars: chunkCharsForBudget(effectiveChunkLimit(settings), 0), partial: st.partial });
     if (!chunk.text && chunk.indices.length) {
         // 新楼层全是空内容：没什么可总结，直接推进进度，免得反复处理
         st.summarizedUpTo = chunk.lastIndex;
@@ -1192,19 +1327,19 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
                 call: async (c) => {
                     setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)) + '（模式A含选条目+指导）');
                     const prompt = buildCombinedPrompt({ catalog, oldArchive: st.archive, newText: c.text });
-                    let p = parseCombinedOutput(await callModelRaw(prompt, 2400, ctrl.signal), validIds);
+                    let p = parseCombinedOutput(await callModelRaw(prompt, 2400, ctrl.signal), validIds, st.archive, st.guidance);
                     if (!p.archiveOk) {
                         setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)) + '，档案部分不合格重新等待');
                         p = parseCombinedOutput(await callModelRaw(prompt
                             + '\n\n注意：上次输出档案部分缺少必需标题。这次必须完整输出六个档案标题、【触发条目】行和三栏指导。',
-                            2400, ctrl.signal), validIds);
+                            2400, ctrl.signal), validIds, st.archive, st.guidance);
                     }
                     return p;
                 },
             });
             chunk = adapted.chunk;
             let parsed = adapted.value;
-            if (!parsed.archiveOk) throw new Error('总结结果缺少档案标题，已保留原有档案和进度');
+            if (!parsed.archiveOk) throw new Error('总结结果没有任何可识别的档案段落，已保留原有档案和进度');
             if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
             st.archive = parsed.archive;
             archiveUpdated = true;
@@ -1224,7 +1359,8 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
                     call: (c) => {
                         setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)));
                         return callChecked(buildPrompt(st.archive, c.text), HEADINGS, '总结结果', undefined, ctrl.signal,
-                            () => setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)) + '，缺标题重新等待'));
+                            () => setActivity('pipeline', formatSummaryStage(c, segment, Math.max(0, pendingBefore - c.indices.length)) + '，无可识别段落重新等待'),
+                            st.archive);
                     },
                 });
                 chunk = adapted.chunk;
@@ -1252,12 +1388,12 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
                     archive: st.archive,
                     recentText: recentCleanText(chat, 6),
                 });
-                let parsed = parseSelectionOutput(await callModelRaw(prompt, 800, ctrl.signal), validIds);
+                let parsed = parseSelectionOutput(await callModelRaw(prompt, 800, ctrl.signal), validIds, st.guidance);
                 if (!parsed.triggersOk && !parsed.guidanceOk) {
                     setActivity('pipeline', '触发清单和指导都不合格，重新等待模型返回');
                     parsed = parseSelectionOutput(await callModelRaw(prompt
                         + '\n\n注意：上次输出格式不合格。第一行必须是【触发条目】编号:强 编号:中 …，然后是三栏指导标题。',
-                        800, ctrl.signal), validIds);
+                        800, ctrl.signal), validIds, st.guidance);
                 }
                 if (getContext()?.chatMetadata !== metaRef) return false;
                 if (!parsed.triggersOk && !parsed.guidanceOk) {
@@ -1412,6 +1548,8 @@ function panelHtml() {
           <label><input type="radio" name="stml_pipeline_mode" value="A">A 一次调用全干（省钱）</label>
           <label><input type="radio" name="stml_pipeline_mode" value="B">B 两次调用（先总结再选条目+指导，默认更稳）</label>
         </div>
+        <label>单段总结上限（字）<input id="stml_chunk_chars" type="number" min="800" max="60000" step="500"></label>
+        <div class="stml_hint" id="stml_chunk_hint">模型吃得下就一次多吃、少调用省用量；输入超限会自动降档重试（设定→6000→3000→1500→800），并记住这个模型能吃下的档位，下次直接用那一档。小上限免费模型（如约 3000 字）会自动降到能用的档，不用手动改。</div>
         <label>常驻条目权重
           <select id="stml_constant_weight">
             <option value="strong">强</option><option value="medium">中</option>
@@ -1437,7 +1575,7 @@ function statusText() {
     const trig = st ? resolveTriggers(worldIndex, st.triggers).length : 0;
     lines.push(`已总结到第 ${(st?.summarizedUpTo ?? -1) + 1} 楼 · 待总结 ${pending} 楼 · `
         + `已过 ${st?.roundsSinceRun ?? 0}/${settings.intervalRounds} 轮 · 模式${settings.pipelineMode} · `
-        + `接管${st?.takeoverEnabled ? `开（本轮触发 ${trig} 条）` : '关'}${apiReady() ? '' : ' · 未配置便宜模型'}`);
+        + `接管${st?.takeoverEnabled ? `开（本轮触发 ${trig} 条）` : '关'} · 单段上限 ${effectiveChunkLimit(settings)} 字${apiReady() ? '' : ' · 未配置便宜模型'}`);
     return lines.join('\n');
 }
 
@@ -1598,6 +1736,15 @@ function renderModelSelect() {
         .map((o) => `<option value="${esc(o.value)}" ${o.selected ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
 }
 
+function updateChunkHint() {
+    const el = $('#stml_chunk_hint');
+    if (!el) return;
+    const learned = settings.learnedChunkLimits?.[settings.model?.trim()];
+    el.textContent = '模型吃得下就一次多吃、少调用省用量；输入超限会自动降档重试（设定→6000→3000→1500→800），'
+        + '并记住这个模型能吃下的档位，下次直接用那一档。小上限免费模型会自动降到能用的档，不用手动改。'
+        + (learned ? `当前模型已记住成功档位 ${learned} 字。` : '');
+}
+
 function fillSettingsForm() {
     $('#stml_api_base').value = settings.apiBase;
     $('#stml_api_key').value = settings.apiKey;
@@ -1618,6 +1765,8 @@ function fillSettingsForm() {
     $('#stml_hide').checked = settings.hideEnabled;
     $('#stml_keep').value = settings.hideKeepRecent;
     $('#stml_guidance_depth').value = settings.guidanceDepth;
+    $('#stml_chunk_chars').value = settings.summaryChunkChars;
+    updateChunkHint();
 }
 
 function bindPanel() {
@@ -1637,13 +1786,14 @@ function bindPanel() {
     };
     bind('#stml_api_base', 'apiBase', (v) => v.trim());
     bind('#stml_api_key', 'apiKey', (v) => v.trim());
-    bind('#stml_model', 'model', (v) => v.trim(), renderModelSelect);
+    bind('#stml_model', 'model', (v) => v.trim(), () => { renderModelSelect(); updateChunkHint(); });
     $('#stml_model_select').addEventListener('change', (e) => {
         if (!e.target.value) return;
         settings.model = e.target.value;
         $('#stml_model').value = settings.model;
         saveSettings();
         warnedNoConfig = false;
+        updateChunkHint();
         renderPanel();
         toast('success', `已选择模型「${settings.model}」`);
     });
@@ -1654,6 +1804,19 @@ function bindPanel() {
     bind('#stml_keep', 'hideKeepRecent', (v) => Math.max(0, Number(v) || 0), applyHide);
     bind('#stml_guidance_depth', 'guidanceDepth', clampDepth, refreshInjection);
     bind('#stml_constant_weight', 'constantWeight');
+    $('#stml_chunk_chars').addEventListener('change', (e) => {
+        settings.summaryChunkChars = clampChunkChars(e.target.value);
+        e.target.value = settings.summaryChunkChars;
+        // 改了设定就让当前模型重新从设定值试起，否则旧的低档位会一直压着新设定
+        const modelName = settings.model?.trim();
+        if (modelName && settings.learnedChunkLimits[modelName] != null) {
+            settings.learnedChunkLimits = { ...settings.learnedChunkLimits };
+            delete settings.learnedChunkLimits[modelName];
+        }
+        saveSettings();
+        updateChunkHint();
+        renderPanel();
+    });
 
     document.querySelectorAll('input[name="stml_interval_choice"]').forEach((r) => {
         r.addEventListener('change', () => {
