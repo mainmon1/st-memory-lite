@@ -118,7 +118,9 @@ const isCountable = (m) => Boolean(m) &&!(m.is_system &&!m.extra?.[HIDE_MARKER])
 * 选取增量楼层：summarizedUpTo 之后的可计数消息，最多 maxCount 条、maxChars 字。
 * 总结只吃新楼层，靠 summarizedUpTo + 指纹防重复、防历史变动。
 */
-export function selectIncremental(chat, summarizedUpTo, { maxCount = 60, maxChars = 30000} = {}) {
+export const SUMMARY_MAX_COUNT = 12;
+export const SUMMARY_MAX_CHARS = 8000;
+export function selectIncremental(chat, summarizedUpTo, { maxCount = SUMMARY_MAX_COUNT, maxChars = SUMMARY_MAX_CHARS} = {}) {
 const indices = [];
 const lines = [];
 let chars = 0;
@@ -542,7 +544,7 @@ export function describeApiError(error, timeoutMs = MODEL_TIMEOUT_MS) {
 const msg = String(error?.message || error || '未知错误');
 if (error?.code === 'timeout' || /timeout|timed out/i.test(msg)) {
 const sec = Math.round((error?.timeoutMs || timeoutMs) / 1000);
-return `等待模型超过${sec}秒无响应，可能是网络不通或模型太慢`;
+return `等待模型超过${sec}秒无响应，可能是网络不通或模型太慢；积压已自动分段，若仍超时请换更快的模型`;
 }
 const status = error?.status || Number(msg.match(/HTTP\s+(\d{3})/)?.[1]) || 0;
 if (error?.code === 'http' || status) {
@@ -561,6 +563,14 @@ export function formatStageText(stage, startedAt, now = Date.now()) {
 if (!stage) return '';
 const sec = Math.max(0, Math.floor((now - (startedAt || now)) / 1000));
 return `${stage}… 已等待 ${sec} 秒`;
+}
+
+/** 总结阶段文本：本段楼数范围 + 分段进度，让用户看得出积压在逐段推进。 */
+export function formatSummaryStage(chunk, segment = 1, remaining = 0) {
+const idx = chunk?.indices || [];
+const range = idx.length ? `第 ${idx[0] + 1}-${idx[idx.length - 1] + 1} 楼` : '新楼层';
+const seg = remaining > 0 || segment > 1 ? `（第 ${segment} 段，本段后还剩 ${remaining} 楼）` : '';
+return `总结${range}${seg}，等待模型返回`;
 }
 
 export function formatClock(at) {
@@ -771,7 +781,7 @@ async function apiFetch(path, options = {}) {
     }
 }
 
-async function callModelRaw(prompt, maxTokens = 2500, signal) {
+async function callModelRaw(prompt, maxTokens = 1600, signal) {
     const json = await apiFetch('/chat/completions', {
         method: 'POST',
         signal,
@@ -785,7 +795,7 @@ async function callModelRaw(prompt, maxTokens = 2500, signal) {
     return stripFences(extractContent(json));
 }
 
-async function callModel(prompt, headings, maxTokens = 2500, signal) {
+async function callModel(prompt, headings, maxTokens = 1600, signal) {
     return normalizeHeaded(await callModelRaw(prompt, maxTokens, signal), headings);
 }
 
@@ -1019,7 +1029,7 @@ function applySelection(st, parsed, index) {
  * 接管关或没选书：只总结。无新楼层但接管开：只重选条目+指导。
  * 失败/取消进入 5 分钟冷却、轮次不清零、绝不自动续跑；手动运行不受冷却限制。
  */
-async function runPipeline({ manual = false, continuation = false } = {}) {
+async function runPipeline({ manual = false, continuation = false, segment = 1 } = {}) {
     if (pipelineRunning || indexBuilding) { if (manual) toast('info', '流水线正在运行，稍等'); return false; }
     const ctx = getContext();
     const chat = ctx?.chat;
@@ -1093,16 +1103,16 @@ async function runPipeline({ manual = false, continuation = false } = {}) {
 
         if (doSelect && chunk.text && settings.pipelineMode === 'A') {
             // 模式 A：一次调用全干
-            setActivity('pipeline', '总结+选条目+指导（模式A），等待模型返回');
+            setActivity('pipeline', formatSummaryStage(chunk, segment, Math.max(0, pendingBefore - chunk.indices.length)) + '（模式A含选条目+指导）');
             const prompt = buildCombinedPrompt({
                 catalog: formatCatalog(index, st.tagCache), oldArchive: st.archive, newText: chunk.text,
             });
-            let parsed = parseCombinedOutput(await callModelRaw(prompt, 3000, ctrl.signal), validIds);
+            let parsed = parseCombinedOutput(await callModelRaw(prompt, 2400, ctrl.signal), validIds);
             if (!parsed.archiveOk) {
-                setActivity('pipeline', '档案部分不合格，重新等待模型返回');
+                setActivity('pipeline', formatSummaryStage(chunk, segment, Math.max(0, pendingBefore - chunk.indices.length)) + '，档案部分不合格重新等待');
                 parsed = parseCombinedOutput(await callModelRaw(prompt
                     + '\n\n注意：上次输出档案部分缺少必需标题。这次必须完整输出六个档案标题、【触发条目】行和三栏指导。',
-                    3000, ctrl.signal), validIds);
+                    2400, ctrl.signal), validIds);
             }
             if (!parsed.archiveOk) throw new Error('总结结果缺少档案标题，已保留原有档案和进度');
             if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
@@ -1117,9 +1127,9 @@ async function runPipeline({ manual = false, continuation = false } = {}) {
         } else {
             // 模式 B / 只总结 / 无新楼层只重选：先总结落盘，再选条目+指导
             if (chunk.text) {
-                setActivity('pipeline', '总结档案，等待模型返回');
+                setActivity('pipeline', formatSummaryStage(chunk, segment, Math.max(0, pendingBefore - chunk.indices.length)));
                 const result = await callChecked(buildPrompt(st.archive, chunk.text), HEADINGS, '总结结果', undefined, ctrl.signal,
-                    () => setActivity('pipeline', '总结结果缺标题，重新等待模型返回'));
+                    () => setActivity('pipeline', formatSummaryStage(chunk, segment, Math.max(0, pendingBefore - chunk.indices.length)) + '，缺标题重新等待'));
                 if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
                 st.archive = result;
                 archiveUpdated = true;
@@ -1209,8 +1219,8 @@ async function runPipeline({ manual = false, continuation = false } = {}) {
         renderPanel();
         // 积压续跑只在本次成功且增量被截断时触发；失败绝不续跑
         const pending = pendingCount(getContext()?.chat || [], getState()?.summarizedUpTo ?? -1);
-        if (settings.autoEnabled && archiveUpdated && shouldContinueBacklog(success, pending, chunkCapped)) {
-            setTimeout(() => runPipeline({ continuation: true }), 500);
+        if (archiveUpdated && shouldContinueBacklog(success, pending, chunkCapped)) {
+            setTimeout(() => runPipeline({ continuation: true, segment: segment + 1 }), 500);
         }
     }
 }
@@ -1687,16 +1697,44 @@ function bindPanel() {
     $('#stml_test').onclick = async () => {
         const t0 = Date.now();
         setActivity('test', '测试连接，等待 API 返回');
+        let models;
         try {
-            const models = parseModels(await apiFetch('/models', { timeout: 30000 }));
-            clearFailure('test');
-            const cur = settings.model?.trim();
-            const warn = cur && models.length && !models.includes(cur) ? `；注意：当前填的模型「${cur}」不在列表里` : '';
-            toast('success', `连接正常：获取到 ${models.length} 个模型，耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒${warn}`);
+            models = parseModels(await apiFetch('/models', { timeout: 30000 }));
         } catch (err) {
             const msg = describeApiError(err, 30000);
             noteFailure('test', '测试连接', msg);
-            toast('error', '连接失败：' + msg);
+            toast('error', '连接失败（地址都不通）：' + msg);
+            clearActivity('test');
+            return;
+        }
+        const cur = settings.model?.trim();
+        const warn = cur && models.length && !models.includes(cur) ? `；注意：当前填的模型「${cur}」不在列表里` : '';
+        if (!cur) {
+            noteFailure('test', '测试连接', '地址通，但还没填模型名，没法验证模型是否干活');
+            toast('warning', `地址通：获取到 ${models.length} 个模型，但还没填模型名，填上再测模型是否真的回复`);
+            clearActivity('test');
+            return;
+        }
+        // 地址通不等于模型干活：再发一条极短真实调用验证
+        setActivity('test', `地址通（${models.length} 个模型），正在验证模型「${cur}」是否真的回复`);
+        const t1 = Date.now();
+        try {
+            const json = await apiFetch('/chat/completions', {
+                method: 'POST', timeout: 20000,
+                body: JSON.stringify({
+                    model: cur,
+                    messages: [{ role: 'user', content: '只回复两个字：正常' }],
+                    temperature: 0, max_tokens: 10,
+                }),
+            });
+            const reply = stripFences(extractContent(json)).trim();
+            if (!reply) throw new Error('模型返回了空内容');
+            clearFailure('test');
+            toast('success', `连接正常：${models.length} 个模型，模型「${cur}」真的回复了「${reply.slice(0, 20)}」，调用耗时 ${((Date.now() - t1) / 1000).toFixed(1)} 秒（总耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒）${warn}`);
+        } catch (err) {
+            const msg = describeApiError(err, 20000);
+            noteFailure('test', '测试连接', `地址通但模型调用失败：${msg}`);
+            toast('error', `地址通（${models.length} 个模型），但模型「${cur}」调用失败：${msg}${warn}`);
         } finally { clearActivity('test'); }
     };
 }
