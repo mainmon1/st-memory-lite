@@ -1,11 +1,11 @@
 {
   "author": "mainmon1",
-  "css": "style.css",
+  "css": "style.css?v=1.2.4",
   "display_name": "ST Memory Lite",
   "homePage": "https://github.com/mainmon1/st-memory-lite",
-  "js": "index.js",
+  "js": "index.js?v=1.2.4",
   "loading_order": 20,
   "optional": [],
   "requires": [],
-  "version": "1.2.3"
+  "version": "1.2.4"
 }
