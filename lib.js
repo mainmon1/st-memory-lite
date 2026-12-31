@@ -1,10 +1,10 @@
 /**
- * ST Memory Lite 纯逻辑 + API 客户端 + 面板模板（1.4.0）
+ * ST Memory Lite 纯逻辑 + API 客户端 + 面板模板（1.4.1）
  * 从 index.js 拆出：单文件过大 GitHub 推不上去。index.js 只留宿主接触面/UI/流水线。
  */
 
 export const EXT_ID = 'st-memory-lite';
-export const VERSION = '1.4.0';
+export const VERSION = '1.4.1';
 export const META_KEY = 'st_memory_lite';
 export const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
