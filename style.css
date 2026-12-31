@@ -29,3 +29,14 @@
     position: fixed; right: 12px; bottom: 90px; z-index: 9999;
     border-radius: 999px; padding: 8px 14px; cursor: pointer;
 }
+.stml_radio_row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 8px 0; }
+.stml_radio_row label { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
+.stml_radio_row input[type="number"] { width: 64px; padding: 5px; border-radius: 6px; box-sizing: border-box; }
+#stml_panel select { padding: 5px; border-radius: 6px; }
+.stml_trigger_summary { margin: 8px 0; word-break: break-word; }
+.stml_index_list { max-height: 240px; overflow-y: auto; border: 1px solid var(--SmartThemeBorderColor, #444); border-radius: 8px; padding: 4px 8px; }
+.stml_index_list:empty { display: none; }
+.stml_index_row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(128,128,128,.18); }
+.stml_index_row:last-child { border-bottom: none; }
+.stml_index_main { word-break: break-all; }
+.stml_index_row select { flex: none; }

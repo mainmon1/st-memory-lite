@@ -1,320 +1,578 @@
 /**
- * ST Memory Lite — 轻量剧情档案
- * 滚动总结成一份结构化档案，按聊天存 metadata，生成前注入。
- * 总结走单独配置的便宜模型；未配置时绝不使用当前聊天模型。
- */
+* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.2.1）
+* 后台流水线：AI 回复后按轮次自动运行，做三件事——总结档案、
+* 从接管的世界书索引里选本轮触发条目（强/中/弱）、生成剧情指导。
+* 全部走单独配置的便宜模型；未配置时绝不使用当前聊天模型。
+*/
 
 export const EXT_ID = 'st-memory-lite';
 const META_KEY = 'st_memory_lite';
 const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
-export const DIGEST_HEADINGS = ['【世界规则】', '【势力与地点】', '【人物设定】', '【剧情钩子】', '【矛盾与重复】'];
 export const GUIDANCE_HEADINGS = ['【接下来往哪走】', '【不能怎么写】', '【突出什么】'];
+export const TRIGGER_HEADING = '【触发条目】';
 export const GUIDANCE_KEY = EXT_ID + '_guidance';
+export const TRIGGER_KEYS = {
+strong: EXT_ID + '_trigger_strong',
+medium: EXT_ID + '_trigger_medium',
+weak: EXT_ID + '_trigger_weak',
+};
+/** 条目总数超过这个数才用便宜模型分块打标签；不超过只用本地目录。 */
+export const TAG_THRESHOLD = 30;
+export const WEIGHTS = ['strong', 'medium', 'weak'];
+export const WEIGHT_LABEL = { strong: '强', medium: '中', weak: '弱'};
+const WEIGHT_RANK = { strong: 3, medium: 2, weak: 1};
 
 export const DEFAULT_SETTINGS = {
-    apiBase: '', apiKey: '', model: '',
-    autoEnabled: true, interval: 10,
-    injectEnabled: true, injectDepth: 2,
-    hideEnabled: false, hideKeepRecent: 12,
-    guidanceDepth: 1,
+apiBase: '', apiKey: '', model: '',
+autoEnabled: true,
+intervalRounds: 2, intervalChoice: '2', // 每 N 轮（1 轮 = 一轮 AI 回复）
+pipelineMode: 'B', // A 一次调用全干 / B 两次调用（先总结再选条目+指导）
+constantWeight: 'strong', // 常驻条目强制权重下限：strong/medium/weak/none
+injectEnabled: true, injectDepth: 2,
+hideEnabled: false, hideKeepRecent: 12,
+guidanceDepth: 1,
 };
+
+/**
+* 设置迁移：旧版 interval 是「每几楼」。旧值 1–3 直接当轮数；
+* 旧值 >3（如默认 10 楼）不硬换算成轮数（会突然变得很少跑或很费），重置为 2 轮。
+*/
+export function migrateSettings(saved = {}) {
+const s = {...DEFAULT_SETTINGS,...(saved && typeof saved === 'object'? saved: {})};
+if (saved?.intervalRounds == null) {
+const old = Number(saved?.interval);
+s.intervalRounds = old >= 1 && old <= 3? Math.floor(old): 2;
+}
+s.intervalRounds = Math.max(1, Math.floor(Number(s.intervalRounds) || 2));
+s.intervalChoice = saved?.intervalChoice === 'custom'
+? 'custom'
+: ([1, 2, 3].includes(s.intervalRounds)? String(s.intervalRounds): 'custom');
+delete s.interval;
+if (!['A', 'B'].includes(s.pipelineMode)) s.pipelineMode = 'B';
+if (![...WEIGHTS, 'none'].includes(s.constantWeight)) s.constantWeight = 'strong';
+return s;
+}
 
 /* ---------------- 纯逻辑（可单测） ---------------- */
 
 /** 清洗消息正文：剥推理标签、生图等标签、HTML 噪音。 */
 export function cleanText(raw) {
-    let t = String(raw ?? '');
-    t = t.replace(/<(think|analysis|reasoning|thinking)[\s\S]*?<\/\1>/gi, ' ');
-    t = t.replace(/<(think|analysis|reasoning|thinking)>[\s\S]*$/gi, ' ');
-    t = t.replace(/\[(image|voice|video)\][\s\S]*?\[\/\1\]/gi, ' ');
-    t = t.replace(/\[(image|voice|video)[^\]]*\]/gi, ' ');
-    t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
-    t = t.replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n');
-    t = t.replace(/<[^>]+>/g, ' ');
-    t = t.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
-    return t.replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+let t = String(raw?? '');
+t = t.replace(/<(think|analysis|reasoning|thinking)[\s\S]*?<\/\1>/gi, ' ');
+t = t.replace(/<(think|analysis|reasoning|thinking)>[\s\S]*$/gi, ' ');
+t = t.replace(/\[(image|voice|video)\][\s\S]*?\[\/\1\]/gi, ' ');
+t = t.replace(/\[(image|voice|video)[^\]]*\]/gi, ' ');
+t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ');
+t = t.replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n');
+t = t.replace(/<[^>]+>/g, ' ');
+t = t.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
+return t.replace(/[ \t]+/g, ' ').replace(/\x20?\n\x20?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /** 标题齐全且顺序正确才算合格。 */
 export function validateHeadings(text, headings) {
-    const t = String(text ?? '');
-    let pos = -1;
-    for (const h of headings) {
-        const i = t.indexOf(h, pos + 1);
-        if (i < 0) return { ok: false, missing: h };
-        pos = i;
-    }
-    return { ok: true };
+const t = String(text?? '');
+let pos = -1;
+for (const h of headings) {
+const i = t.indexOf(h, pos + 1);
+if (i < 0) return { ok: false, missing: h};
+pos = i;
+}
+return { ok: true};
 }
 
-/** 六个标题齐全且顺序正确才算合格档案。 */
 export const validateArchive = (text) => validateHeadings(text, HEADINGS);
-export const validateDigest = (text) => validateHeadings(text, DIGEST_HEADINGS);
 export const validateGuidance = (text) => validateHeadings(text, GUIDANCE_HEADINGS);
 
 /** 去掉模型可能带的代码围栏和首个标题前废话。 */
 export function normalizeHeaded(text, headings) {
-    let t = String(text ?? '').trim();
-    t = t.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/, '').trim();
-    const i = t.indexOf(headings[0]);
-    if (i > 0) t = t.slice(i).trim();
-    return t;
+let t = String(text?? '').trim();
+t = t.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/, '').trim();
+const i = t.indexOf(headings[0]);
+if (i > 0) t = t.slice(i).trim();
+return t;
 }
 
 export const normalizeArchive = (text) => normalizeHeaded(text, HEADINGS);
 
-/** FNV-1a 指纹，用于检测已总结楼层被编辑/删除。 */
-export function fingerprint(text) {
-    let h = 0x811c9dc5;
-    const s = String(text ?? '');
-    for (let i = 0; i < s.length; i++) {
-        h ^= s.charCodeAt(i);
-        h = Math.imul(h, 0x01000193) >>> 0;
-    }
-    return h.toString(36) + ':' + s.length;
+/** 去掉代码围栏（触发清单/标签行这类非标题格式用）。 */
+export function stripFences(text) {
+return String(text?? '').trim().replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/, '').trim();
 }
 
-const isCountable = (m) => Boolean(m) && !(m.is_system && !m.extra?.[HIDE_MARKER]);
+/** FNV-1a 指纹，用于检测已总结楼层被编辑/删除、世界书条目改动。 */
+export function fingerprint(text) {
+let h = 0x811c9dc5;
+const s = String(text?? '');
+for (let i = 0; i < s.length; i++) {
+h ^= s.charCodeAt(i);
+h = Math.imul(h, 0x01000193) >>> 0;
+}
+return h.toString(36) + ':' + s.length;
+}
+
+const isCountable = (m) => Boolean(m) &&!(m.is_system &&!m.extra?.[HIDE_MARKER]);
 
 /**
- * 选取增量楼层：summarizedUpTo 之后的可计数消息，最多 maxCount 条、maxChars 字。
- * 返回 { indices, text, lastIndex }，text 已标发言人并清洗。
- */
-export function selectIncremental(chat, summarizedUpTo, { maxCount = 60, maxChars = 30000 } = {}) {
-    const indices = [];
-    const lines = [];
-    let chars = 0;
-    for (let i = Math.max(0, summarizedUpTo + 1); i < (chat?.length || 0); i++) {
-        const m = chat[i];
-        if (!isCountable(m)) continue;
-        const body = cleanText(m.mes);
-        if (!body) { indices.push(i); continue; }
-        if (indices.length >= maxCount || (chars + body.length > maxChars && lines.length)) break;
-        indices.push(i);
-        chars += body.length;
-        lines.push(`${m.is_user ? '用户' : (m.name || '角色')}：${body}`);
-    }
-    return { indices, text: lines.join('\n\n'), lastIndex: indices.length ? indices[indices.length - 1] : summarizedUpTo };
+* 选取增量楼层：summarizedUpTo 之后的可计数消息，最多 maxCount 条、maxChars 字。
+* 总结只吃新楼层，靠 summarizedUpTo + 指纹防重复、防历史变动。
+*/
+export function selectIncremental(chat, summarizedUpTo, { maxCount = 60, maxChars = 30000} = {}) {
+const indices = [];
+const lines = [];
+let chars = 0;
+for (let i = Math.max(0, summarizedUpTo + 1); i < (chat?.length || 0); i++) {
+const m = chat[i];
+if (!isCountable(m)) continue;
+const body = cleanText(m.mes);
+if (!body) { indices.push(i); continue;}
+if (indices.length >= maxCount || (chars + body.length > maxChars && lines.length)) break;
+indices.push(i);
+chars += body.length;
+lines.push(`${m.is_user? '用户': (m.name || '角色')}：${body}`);
+}
+return { indices, text: lines.join('\n\n'), lastIndex: indices.length? indices[indices.length - 1]: summarizedUpTo};
 }
 
 /** 距上次总结还有多少条可计数消息。 */
 export function pendingCount(chat, summarizedUpTo) {
-    let n = 0;
-    for (let i = Math.max(0, summarizedUpTo + 1); i < (chat?.length || 0); i++) if (isCountable(chat[i])) n++;
-    return n;
+let n = 0;
+for (let i = Math.max(0, summarizedUpTo + 1); i < (chat?.length || 0); i++) if (isCountable(chat[i])) n++;
+return n;
 }
 
-/**
- * 找第一个与已存指纹不符的已总结楼层；无变动返回 -1。
- * fingerprints[i] 是第 i 楼总结时的指纹（未总结/系统楼为 null）。
- */
+/** 最近 N 条可计数消息的清洗文本（选条目时给模型看当前场景）。 */
+export function recentCleanText(chat, count = 6) {
+const lines = [];
+for (let i = (chat?.length || 0) - 1; i >= 0 && lines.length < count; i--) {
+const m = chat[i];
+if (!isCountable(m)) continue;
+const body = cleanText(m.mes);
+if (body) lines.unshift(`${m.is_user? '用户': (m.name || '角色')}：${body}`);
+}
+return lines.join('\n\n');
+}
+
+/** 找第一个与已存指纹不符的已总结楼层；无变动返回 -1。 */
 export function findHistoryChange(chat, summarizedUpTo, fingerprints) {
-    if (!Array.isArray(fingerprints)) return -1;
-    for (let i = 0; i <= summarizedUpTo; i++) {
-        const fp = fingerprints[i];
-        if (!fp) continue;
-        if (i >= (chat?.length || 0) || fingerprint(chat[i]?.mes) !== fp) return i;
-    }
-    return -1;
+if (!Array.isArray(fingerprints)) return -1;
+for (let i = 0; i <= summarizedUpTo; i++) {
+const fp = fingerprints[i];
+if (!fp) continue;
+if (i >= (chat?.length || 0) || fingerprint(chat[i]?.mes)!== fp) return i;
+}
+return -1;
 }
 
-/** 提要喂给总结模型时截断，避免挤占新对话。 */
-export function truncateForPrompt(text, maxChars = 3000) {
-    const t = String(text ?? '').trim();
-    return t.length > maxChars ? t.slice(0, maxChars) + '\n（提要过长，已截断）' : t;
+export function buildPrompt(oldArchive, newText) {
+return [
+'你是一个剧情档案维护员。下面给你一份旧档案和一段新对话，请把新对话合并进档案，输出更新后的完整档案。',
+'',
+'硬性规则：',
+'1. 只输出档案正文，不要解释、不要代码围栏。',
+'2. 必须按顺序使用这六个标题，一字不差：' + HEADINGS.join(' '),
+'3. 没变化的段落原样保留，只改动有变化的部分。',
+'4. 总长控制在约1500字以内；过时细节删掉，只留对后续剧情有用的。',
+'5. 不许脑补：内心状态只记对话中有依据的，没有依据写「未明示」。区分主观认知（某人以为）与客观事实（实际发生），不要混为一谈。',
+'6. 【内心状态】记主角的情绪、目标、以及他对其他人的看法；配角只记关系和一句话状态。',
+'7. 【心理变化及原因】记心理从什么变成什么，并写明是哪件事触发的。',
+'8. 【未决事项】记伏笔、秘密、误会、未兑现的承诺。',
+'',
+'旧档案：',
+oldArchive?.trim()? oldArchive.trim(): '（空，这是第一次总结）',
+'',
+'新对话：',
+newText,
+].join('\n');
 }
 
-export function buildPrompt(oldArchive, newText, worldDigest = '') {
-    return [
-        '你是一个剧情档案维护员。下面给你一份旧档案和一段新对话，请把新对话合并进档案，输出更新后的完整档案。',
-        '',
-        '硬性规则：',
-        '1. 只输出档案正文，不要解释、不要代码围栏。',
-        '2. 必须按顺序使用这六个标题，一字不差：' + HEADINGS.join(' '),
-        '3. 没变化的段落原样保留，只改动有变化的部分。',
-        '4. 总长控制在约1500字以内；过时细节删掉，只留对后续剧情有用的。',
-        '5. 不许脑补：内心状态只记对话中有依据的，没有依据写「未明示」。区分主观认知（某人以为）与客观事实（实际发生），不要混为一谈。',
-        '6. 【内心状态】记主角的情绪、目标、以及他对其他人的看法；配角只记关系和一句话状态。',
-        '7. 【心理变化及原因】记心理从什么变成什么，并写明是哪件事触发的。',
-        '8. 【未决事项】记伏笔、秘密、误会、未兑现的承诺。',
-        '',
-        '旧档案：',
-        oldArchive?.trim() ? oldArchive.trim() : '（空，这是第一次总结）',
-        ...(worldDigest?.trim() ? [
-            '',
-            '世界书提要（仅作设定参考，帮助人名与规则不写错；提要里写的是设定，不代表已发生，不要把未发生的事写进档案）：',
-            truncateForPrompt(worldDigest),
-        ] : []),
-        '',
-        '新对话：',
-        newText,
-    ].join('\n');
-}
+/* ---------------- 世界书索引 / 标签 / 触发（纯逻辑） ---------------- */
 
-/* ---------------- 世界书解析 / 剧情指导（纯逻辑） ---------------- */
+const entryKeys = (e) => [...(Array.isArray(e?.key)? e.key: []),...(Array.isArray(e?.keysecondary)? e.keysecondary: [])]
+.map((k) => String(k).trim()).filter(Boolean);
 
 /**
- * 把一本世界书的条目拼成待解析文本块数组。
- * entries 可以是 ST 的 {uid: entry} 对象，也可以是数组。
- * 跳过禁用条目和空内容；保留标题、关键词、常驻标记供模型理解触发方式。
- */
-export function formatWorldEntries(bookName, entries) {
-    const list = Array.isArray(entries) ? entries : Object.values(entries || {});
-    const blocks = [];
-    for (const e of list) {
-        if (!e || e.disable) continue;
-        const content = String(e.content ?? '').trim();
-        if (!content) continue;
-        const title = String(e.comment || e.name || '').trim();
-        const keys = [...(Array.isArray(e.key) ? e.key : []), ...(Array.isArray(e.keysecondary) ? e.keysecondary : [])]
-            .map((k) => String(k).trim()).filter(Boolean);
-        const head = [`[世界书《${bookName}》条目${title ? '：' + title : ''}]`];
-        if (e.constant) head.push('（常驻条目）');
-        if (keys.length) head.push('触发词：' + keys.join('、'));
-        blocks.push(head.join(' ') + '\n' + content);
-    }
-    return blocks;
+* 建内部索引：books = [{name, entries}]，entries 可为 ST 的 {uid: entry} 或数组。
+* 全局编号从 1 起跨书连续；跳过禁用与空内容条目。
+* 每条含 书名/uid/标题/触发词/常驻/原文/长度/指纹，原文只留内存不存 metadata。
+*/
+export function buildWorldIndex(books) {
+const index = [];
+for (const book of books || []) {
+const name = String(book?.name?? '');
+const raw = book?.entries;
+const pairs = Array.isArray(raw)
+? raw.map((e, i) => [e?.uid?? i, e])
+: Object.entries(raw || {});
+for (const [uidKey, e] of pairs) {
+if (!e || e.disable) continue;
+const content = String(e.content?? '').trim();
+if (!content) continue;
+const keys = entryKeys(e);
+const title = String(e.comment || e.name || '').trim() || keys[0] || `条目${uidKey}`;
+index.push({
+id: index.length + 1,
+book: name,
+uid: e.uid?? uidKey,
+title,
+keys,
+constant: Boolean(e.constant),
+content,
+length: content.length,
+fingerprint: fingerprint(content),
+});
+}
+}
+return index;
+}
+
+/** 索引目录行（喂给选条目模型，不含原文；有标签时标签优先展示）。 */
+export function formatCatalog(index, tagCache = {}) {
+return (index || []).map((e) => {
+const tag = tagCache?.[e.fingerprint];
+const parts = [`${e.id}｜《${e.book}》${e.title}`];
+if (e.constant) parts.push('常驻');
+if (e.keys.length) parts.push('触发词:' + e.keys.slice(0, 8).join('、'));
+if (tag) parts.push(`类型:${tag.type}`, `触发:${tag.condition}`, `关联:${tag.people}`);
+parts.push(`长度${e.length}`);
+return parts.join('｜');
+}).join('\n');
 }
 
 /** 把文本块打包成不超过 maxChars 的分块；单块超长则硬切。 */
 export function chunkBlocks(blocks, maxChars = 12000) {
-    const chunks = [];
-    let cur = '';
-    const flush = () => { if (cur) { chunks.push(cur); cur = ''; } };
-    for (const block of blocks || []) {
-        let b = String(block ?? '');
-        while (b.length > maxChars) {
-            flush();
-            chunks.push(b.slice(0, maxChars));
-            b = b.slice(maxChars);
-        }
-        if (!b) continue;
-        if (cur && cur.length + 2 + b.length > maxChars) flush();
-        cur = cur ? cur + '\n\n' + b : b;
-    }
-    flush();
-    return chunks;
+const chunks = [];
+let cur = '';
+const flush = () => { if (cur) { chunks.push(cur); cur = '';}};
+for (const block of blocks || []) {
+let b = String(block?? '');
+while (b.length > maxChars) {
+flush();
+chunks.push(b.slice(0, maxChars));
+b = b.slice(maxChars);
+}
+if (!b) continue;
+if (cur && cur.length + 2 + b.length > maxChars) flush();
+cur = cur? cur + '\n\n' + b: b;
+}
+flush();
+return chunks;
 }
 
-export function buildDigestPrompt(chunkText, { merge = false } = {}) {
-    return [
-        merge
-            ? '下面是同一批世界书分段解析出的多份提要，请合并成一份完整提要，去掉重复，保留全部关键设定。'
-            : '你是一个世界书整理员。下面是世界书条目原文，请提炼成结构化提要。',
-        '',
-        '硬性规则：',
-        '1. 只输出提要正文，不要解释、不要代码围栏。',
-        '2. 必须按顺序使用这五个标题，一字不差：' + DIGEST_HEADINGS.join(' '),
-        '3. 只整理原文已有的设定，不许编造新设定；某栏原文没有就写「无」。',
-        '4. 【矛盾与重复】指出条目之间互相冲突或重复的内容，没有就写「未发现」。',
-        '5. 【剧情钩子】只记原文埋下的伏笔、未解之谜、可展开的冲突点。',
-        '6. 总长控制在约2000字以内，条目式短句。',
-        '',
-        merge ? '分段提要：' : '世界书条目：',
-        chunkText,
-    ].join('\n');
+/** 待打标签条目拼成文本块：编号|标题|触发词|常驻|内容（截断，够分类即可）。 */
+export function formatTagBlocks(entries, contentChars = 800) {
+return (entries || []).map((e) => [
+`${e.id}|${e.title}`,
+e.keys.length? '触发词:' + e.keys.slice(0, 8).join('、'): '',
+e.constant? '常驻': '',
+'内容:' + e.content.slice(0, contentChars),
+].filter(Boolean).join('|'));
 }
 
-export function buildGuidancePrompt(worldDigest, archive) {
-    return [
-        '你是一个剧情副驾驶。依据世界书提要和当前剧情档案，给下一段剧情写一份简短指导。',
-        '',
-        '硬性规则：',
-        '1. 只输出指导正文，不要解释、不要代码围栏。',
-        '2. 必须按顺序使用这三个标题，一字不差：' + GUIDANCE_HEADINGS.join(' '),
-        '3. 【接下来往哪走】结合未决事项和剧情钩子给 1-3 个方向，不要写具体台词，不要替用户做决定。',
-        '4. 【不能怎么写】列违背世界规则或人物设定的红线。',
-        '5. 【突出什么】指出下一段最该强调的情绪、关系或悬念。',
-        '6. 这是方向建议不是剧本：不得要求剧情无视用户接下来输入的内容。总长约400字以内。',
-        '',
-        '世界书提要：',
-        truncateForPrompt(worldDigest, 4000) || '（无）',
-        '',
-        '当前剧情档案：',
-        archive?.trim() ? archive.trim() : '（档案为空，剧情刚开始）',
-    ].join('\n');
+export function buildTagPrompt(chunkText) {
+return [
+'你是一个世界书索引员。下面是世界书条目（每条以「编号|标题|…|内容:」开头），请给每条打一个极简标签。',
+'',
+'硬性规则：',
+'1. 每条只输出一行，格式严格为：编号|类型|触发条件|关联人物',
+'2. 类型从这些里选一个：人物/地点/势力/规则/物品/事件/其他。',
+'3. 触发条件用一句话说清什么场景下该启用这条（如「进入王城时」「提到魔法代价时」），不超过20字。',
+'4. 关联人物写相关人名，多个用顿号分隔，没有写「无」。',
+'5. 每条都要输出，不要解释、不要代码围栏、不要漏编号。',
+'',
+'条目：',
+chunkText,
+].join('\n');
+}
+
+/** 解析标签行「编号|类型|触发条件|关联人物」，坏行跳过；validIds 给定时过滤野编号。 */
+export function parseTagLines(text, validIds) {
+const valid = validIds? new Set(validIds): null;
+const out = {};
+for (const line of stripFences(text).split('\n')) {
+const m = line.trim().match(/^(\d+)\s*[|｜]\s*([^|｜]+?)\s*[|｜]\s*([^|｜]+?)\s*[|｜]\s*(.+?)\s*$/);
+if (!m) continue;
+const id = Number(m[1]);
+if (valid &&!valid.has(id)) continue;
+out[id] = { type: m[2].trim(), condition: m[3].trim(), people: m[4].trim()};
+}
+return out;
+}
+
+const sortTriggers = (list) => [...list].sort((a, b) =>
+(WEIGHT_RANK[b.weight] - WEIGHT_RANK[a.weight]) || (a.id - b.id));
+
+/**
+* 解析触发清单：认「【触发条目】3:强 7:中 12:弱」一行（全/半角冒号、逗号分隔都行，
+* 也认 strong/medium/weak）。重复编号取最强；validIds 给定时过滤野编号。
+* 返回 [{id, weight}]，按权重降序、编号升序。无有效编号返回空数组。
+*/
+export function parseTriggerList(text, validIds) {
+const t = stripFences(text);
+const headAt = t.indexOf(TRIGGER_HEADING);
+let scope = t;
+if (headAt >= 0) {
+scope = t.slice(headAt + TRIGGER_HEADING.length);
+const lineEnd = scope.indexOf('\n');
+if (lineEnd >= 0) scope = scope.slice(0, lineEnd);
+}
+const valid = validIds? new Set(validIds): null;
+const best = new Map();
+const re = /(\d+)\s*[:：]\s*(强|中|弱|strong|medium|weak)/gi;
+let m;
+while ((m = re.exec(scope))!== null) {
+const id = Number(m[1]);
+if (valid &&!valid.has(id)) continue;
+const weight = { '强': 'strong', '中': 'medium', '弱': 'weak'}[m[2]] || m[2].toLowerCase();
+if (!best.has(id) || WEIGHT_RANK[weight] > WEIGHT_RANK[best.get(id)]) best.set(id, weight);
+}
+return sortTriggers([...best.entries()].map(([id, weight]) => ({ id, weight})));
+}
+
+/** 从选条目输出里拆触发清单 + 三栏指导，各自独立校验。 */
+export function parseSelectionOutput(text, validIds) {
+const t = stripFences(text);
+const triggers = parseTriggerList(t, validIds);
+let guidance = '';
+const gAt = t.indexOf(GUIDANCE_HEADINGS[0]);
+if (gAt >= 0) {
+guidance = t.slice(gAt)
+.replace(new RegExp(TRIGGER_HEADING.replace(/[]/g, '\\$&') + '[^\\n]*'), '')
+.trim();
+}
+return { triggers, triggersOk: triggers.length > 0, guidance, guidanceOk: validateGuidance(guidance).ok};
+}
+
+/**
+* 模式 A 合并输出解析：六标题档案 + 【触发条目】行 + 三栏指导。
+* 三部分独立校验，调用方决定部分接受策略（档案合格先接受，触发/指导不合格沿用旧值）。
+*/
+export function parseCombinedOutput(text, validIds) {
+const t = stripFences(text);
+const aAt = t.indexOf(HEADINGS[0]);
+const trigAt = t.indexOf(TRIGGER_HEADING);
+const gAt = t.indexOf(GUIDANCE_HEADINGS[0]);
+const archiveEnd = [trigAt, gAt].filter((i) => i > aAt).sort((x, y) => x - y)[0]?? t.length;
+const archive = aAt >= 0? t.slice(aAt, archiveEnd).trim(): '';
+const rest = t.slice(Math.min(...[trigAt, gAt].filter((i) => i >= 0), t.length));
+const sel = parseSelectionOutput(rest, validIds);
+return { archive, archiveOk: validateArchive(archive).ok,...sel};
+}
+
+/** 常驻条目权重下限：模型没选也加入，选了但低于下限则抬到下限；none 表示不强制。 */
+export function applyConstantTriggers(triggers, index, constantWeight = 'strong') {
+const list = (triggers || []).map((t) => ({...t}));
+if (!WEIGHTS.includes(constantWeight)) return sortTriggers(list);
+const byId = new Map(list.map((t) => [t.id, t]));
+for (const e of index || []) {
+if (!e.constant) continue;
+const cur = byId.get(e.id);
+if (!cur) { const t = { id: e.id, weight: constantWeight}; list.push(t); byId.set(e.id, t);}
+else if (WEIGHT_RANK[cur.weight] < WEIGHT_RANK[constantWeight]) cur.weight = constantWeight;
+}
+return sortTriggers(list);
+}
+
+/** 把 [{id,weight}] 补上书名/uid/指纹再存，编号漂移时也能对回原条目。 */
+export function enrichTriggers(triggers, index) {
+const byId = new Map((index || []).map((e) => [e.id, e]));
+return (triggers || []).filter((t) => byId.has(t.id)).map((t) => {
+const e = byId.get(t.id);
+return { id: e.id, weight: t.weight, book: e.book, uid: e.uid, fp: e.fingerprint};
+});
+}
+
+/**
+* 把存下的触发对回当前索引：优先按书名+uid 对（编号会因选书变化漂移），
+* 对不上就丢弃（条目已被删/取消选书）；无书名信息时退回按编号对。
+* 返回 [{id, weight, entry}]，同条目重复取最强。
+*/
+export function resolveTriggers(index, triggers) {
+const byBookUid = new Map((index || []).map((e) => [`${e.book}\0${e.uid}`, e]));
+const byId = new Map((index || []).map((e) => [e.id, e]));
+const best = new Map();
+for (const t of triggers || []) {
+if (!WEIGHTS.includes(t?.weight)) continue;
+const entry = t.book!= null? byBookUid.get(`${t.book}\0${t.uid}`): byId.get(t.id);
+if (!entry) continue;
+const cur = best.get(entry.id);
+if (!cur || WEIGHT_RANK[t.weight] > WEIGHT_RANK[cur.weight]) {
+best.set(entry.id, { id: entry.id, weight: t.weight, entry});
+}
+}
+return sortTriggers([...best.values()]);
+}
+
+/**
+* 按权重档拼注入原文：强/中/弱各一份，调用方用三个 setExtensionPrompt key
+* 分深度注入（强深度浅、弱深度深），档内按编号排序，顺序可控。
+*/
+export function buildTriggerInjection(index, triggers) {
+const headers = {
+strong: '以下是本轮强触发的世界书设定原文，请严格遵守并自然融入剧情：',
+medium: '以下是本轮相关的世界书设定原文，请在剧情中保持与之连贯：',
+weak: '以下是弱相关的世界书背景设定，仅在自然时参考，不要强行提及：',
+};
+const out = { strong: '', medium: '', weak: ''};
+const resolved = resolveTriggers(index, triggers);
+for (const w of WEIGHTS) {
+const items = resolved.filter((t) => t.weight === w).sort((a, b) => a.id - b.id);
+if (items.length) {
+out[w] = headers[w] + '\n' + items.map((t) => `【${t.entry.title}】\n${t.entry.content}`).join('\n\n');
+}
+}
+return out;
 }
 
 /** 指导注入文本：软建议，用户输入优先，防塌房。 */
 export function buildGuidanceInjection(guidance) {
-    const g = String(guidance ?? '').trim();
-    if (!g) return '';
-    return '以下是剧情指导（方向建议，不是剧本）：请自然地朝这个方向推进，但用户最新输入优先；'
-        + '若用户意图与指导冲突，一律以用户为准，不得违背或纠正用户。\n' + g;
+const g = String(guidance?? '').trim();
+if (!g) return '';
+return '以下是剧情指导（方向建议，不是剧本）：请自然地朝这个方向推进，但用户最新输入优先；'
++ '若用户意图与指导冲突，一律以用户为准，不得违背或纠正用户。\n' + g;
+}
+
+const SELECTION_RULES = [
+'选条目规则：',
+'1. 只选与当前场景和接下来一段剧情真正相关的条目，不要全选；不相关的宁可不选。',
+'2. 强 = 本轮核心，必须遵守或会出现；中 = 相关，保持连贯；弱 = 背景参考。',
+'3. 常驻条目系统会自动加入，可以不列。只能使用目录里存在的编号，不要编编号。',
+'指导规则：',
+'4. 【接下来往哪走】结合未决事项给 1-3 个方向，不要写具体台词，不要替用户做决定。',
+'5. 【不能怎么写】列违背已选条目设定或人物设定的红线。',
+'6. 【突出什么】指出下一段最该强调的情绪、关系或悬念。',
+'7. 这是方向建议不是剧本：不得要求剧情无视用户接下来输入的内容。指导总长约400字以内。',
+];
+
+export function buildSelectionPrompt({ catalog, archive, recentText}) {
+return [
+'你是一个剧情副驾驶。下面给你世界书索引目录（只有标题/触发词/标签，没有原文）、当前剧情档案和最近对话。',
+'请选出本轮该触发的世界书条目，并写一份简短剧情指导。',
+'',
+'输出格式严格如下，不要解释、不要代码围栏：',
+'第一行：【触发条目】编号:强 编号:中 编号:弱（例：【触发条目】3:强 7:中 12:弱）',
+'然后按顺序输出三栏指导，标题一字不差：' + GUIDANCE_HEADINGS.join(' '),
+'',
+...SELECTION_RULES,
+'',
+'世界书索引目录：',
+catalog || '（空）',
+'',
+'当前剧情档案：',
+archive?.trim()? archive.trim(): '（档案为空，剧情刚开始）',
+'',
+'最近对话：',
+recentText?.trim()? recentText.trim(): '（无）',
+].join('\n');
+}
+
+export function buildCombinedPrompt({ catalog, oldArchive, newText}) {
+return [
+'你同时是剧情档案维护员和剧情副驾驶。下面给你旧档案、一段新对话和世界书索引目录（只有标题/触发词/标签，没有原文）。',
+'请一次完成三件事：把新对话合并进档案、选出本轮该触发的世界书条目、写一份简短剧情指导。',
+'',
+'输出格式严格如下，不要解释、不要代码围栏：',
+'先输出完整档案，必须按顺序使用这六个标题，一字不差：' + HEADINGS.join(' '),
+'档案之后一行：【触发条目】编号:强 编号:中 编号:弱（例：【触发条目】3:强 7:中 12:弱）',
+'最后按顺序输出三栏指导，标题一字不差：' + GUIDANCE_HEADINGS.join(' '),
+'',
+'档案规则：没变化的段落原样保留；总长约1500字以内；不许脑补，内心状态只记有依据的，没有写「未明示」；',
+'区分主观认知（某人以为）与客观事实（实际发生）；【未决事项】记伏笔、秘密、误会、未兑现的承诺。',
+...SELECTION_RULES,
+'',
+'旧档案：',
+oldArchive?.trim()? oldArchive.trim(): '（空，这是第一次总结）',
+'',
+'新对话：',
+newText,
+'',
+'世界书索引目录：',
+catalog || '（空）',
+].join('\n');
 }
 
 export function normalizeApiBase(base) {
-    return String(base ?? '').trim().replace(/\/+$/, '');
+return String(base?? '').trim().replace(/\/+$/, '');
 }
 
 export function extractContent(json) {
-    const c = json?.choices?.[0]?.message?.content;
-    return typeof c === 'string' ? c : '';
+const c = json?.choices?.[0]?.message?.content;
+return typeof c === 'string'? c: '';
 }
 
 export function parseModels(json) {
-    const arr = Array.isArray(json?.data) ? json.data : [];
-    return arr.map((m) => m?.id).filter((id) => typeof id === 'string' && id).sort();
+const arr = Array.isArray(json?.data)? json.data: [];
+return arr.map((m) => m?.id).filter((id) => typeof id === 'string' && id).sort();
 }
 
-/* ---------------- 失败冷却 / 积压续跑决策（纯逻辑） ---------------- */
+/* ---------------- 轮次计数 / 失败冷却 / 续跑决策（纯逻辑） ---------------- */
 
-/** 自动总结失败后的冷却时长：冷却期内不再自动重试，手动总结不受限。 */
+/** 自动流水线失败后的冷却时长：冷却期内不再自动重试，手动运行不受限。 */
 export const FAIL_COOLDOWN_MS = 5 * 60 * 1000;
 
-/** 积压续跑只允许在本次总结成功时触发；失败时进度未推进，续跑必然无限重试。 */
-export function shouldContinueBacklog(success, pending, interval) {
-    return success === true && pending >= Math.max(1, Number(interval) || 10);
-}
-
-/** failedAt 为最近一次失败时间戳；冷却期内自动总结直接跳过。 */
+/** failedAt 为最近一次失败时间戳；冷却期内自动运行直接跳过。 */
 export function isInCooldown(failedAt, now = Date.now(), cooldownMs = FAIL_COOLDOWN_MS) {
-    return Boolean(failedAt) && now - failedAt < cooldownMs;
+return Boolean(failedAt) && now - failedAt < cooldownMs;
 }
-
-/** 模型请求超时：60 秒无响应就报错，不让用户对着「正在总结」干等。 */
-export const MODEL_TIMEOUT_MS = 60000;
 
 /**
- * 把 API 错误翻译成人话。error 可带 code: 'timeout' | 'network' | 'http'，
- * http 时带 status/detail；也认原生 TypeError（Failed to fetch 等）。
- */
+* 是否该自动跑流水线：1 轮 = 一轮 AI 回复，roundsSinceRun 是上次成功后
+* 累计的 AI 回复轮数。失败时计数不清零，但冷却期内不跑，防刷屏。
+*/
+export function shouldRunPipeline({ autoEnabled, running, roundsSinceRun, intervalRounds, failedAt, now = Date.now()} = {}) {
+if (!autoEnabled || running) return false;
+if (isInCooldown(failedAt, now)) return false;
+return (Number(roundsSinceRun) || 0) >= Math.max(1, Number(intervalRounds) || 2);
+}
+
+/**
+* 积压续跑只允许在本次成功且增量被上限截断（还有没吃完的旧楼层）时触发；
+* 失败时进度未推进，续跑必然无限重试——这是 1.1.1 刷屏 bug 的教训。
+*/
+export function shouldContinueBacklog(success, pending, chunkCapped) {
+return success === true && pending > 0 && chunkCapped === true;
+}
+
+/** 模型请求超时：60 秒无响应就报错，不让用户对着「正在运行」干等。 */
+export const MODEL_TIMEOUT_MS = 60000;
+
+/** 把 API 错误翻译成人话。 */
 export function describeApiError(error, timeoutMs = MODEL_TIMEOUT_MS) {
-    const msg = String(error?.message || error || '未知错误');
-    if (error?.code === 'timeout' || /timeout|timed out/i.test(msg)) {
-        const sec = Math.round((error?.timeoutMs || timeoutMs) / 1000);
-        return `等待模型超过${sec}秒无响应，可能是网络不通或模型太慢`;
-    }
-    const status = error?.status || Number(msg.match(/HTTP\s+(\d{3})/)?.[1]) || 0;
-    if (error?.code === 'http' || status) {
-        const detail = String(error?.detail || msg.replace(/^HTTP\s+\d{3}[：:]?\s*/, '')).trim().slice(0, 200);
-        return `API 返回 HTTP ${status || '?'}${detail ? '：' + detail : ''}`;
-    }
-    if (error?.code === 'network' || error?.name === 'TypeError'
-        || /failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
-        return `连不上 API 地址（${msg.slice(0, 120)}）：请检查 API 地址是否填对、网络/VPN 是否能通、服务是否允许浏览器跨域（CORS）`;
-    }
-    return msg;
+const msg = String(error?.message || error || '未知错误');
+if (error?.code === 'timeout' || /timeout|timed out/i.test(msg)) {
+const sec = Math.round((error?.timeoutMs || timeoutMs) / 1000);
+return `等待模型超过${sec}秒无响应，可能是网络不通或模型太慢`;
+}
+const status = error?.status || Number(msg.match(/HTTP\s+(\d{3})/)?.[1]) || 0;
+if (error?.code === 'http' || status) {
+const detail = String(error?.detail || msg.replace(/^HTTP\s+\d{3}[：:]?\s*/, '')).trim().slice(0, 200);
+return `API 返回 HTTP ${status || '?'}${detail? '：' + detail: ''}`;
+}
+if (error?.code === 'network' || error?.name === 'TypeError'
+|| /failed to fetch|networkerror|load failed|network request failed/i.test(msg)) {
+return `连不上 API 地址（${msg.slice(0, 120)}）：请检查 API 地址是否填对、网络/VPN 是否能通、服务是否允许浏览器跨域（CORS）`;
+}
+return msg;
 }
 
 /** 运行中状态文本：阶段 + 已等待秒数，让用户看得出到底在没在跑。 */
 export function formatStageText(stage, startedAt, now = Date.now()) {
-    if (!stage) return '';
-    const sec = Math.max(0, Math.floor((now - (startedAt || now)) / 1000));
-    return `${stage}… 已等待 ${sec} 秒`;
+if (!stage) return '';
+const sec = Math.max(0, Math.floor((now - (startedAt || now)) / 1000));
+return `${stage}… 已等待 ${sec} 秒`;
 }
 
 export function formatClock(at) {
-    const d = new Date(at);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+const d = new Date(at);
+const pad = (n) => String(n).padStart(2, '0');
+return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 /** 上次失败常驻状态行（toast 可能被错过）：直到下次成功才清除。 */
 export function formatLastFailure(failure) {
-    if (!failure?.message) return '';
-    return `上次${failure.label || '操作'}失败（${formatClock(failure.at)}）：${failure.message}`;
+if (!failure?.message) return '';
+return `上次${failure.label || '操作'}失败（${formatClock(failure.at)}）：${failure.message}`;
 }
 
 /* ---------------- ST 宿主接触面 ---------------- */
@@ -326,25 +584,25 @@ const toast = (type, msg) => {
 };
 
 let settings = { ...DEFAULT_SETTINGS };
-let summarizing = false;
-let parsingWorld = false;
-let generatingGuidance = false;
+let pipelineRunning = false;
+let indexBuilding = false;
 let warnedNoConfig = false;
 let warnedHistory = false;
-let lastSummaryFailAt = 0;
-let summarizeCtrl = null;
-let parseCtrl = null;
-let guidanceCtrl = null;
+let lastFailAt = 0;
+let pipelineCtrl = null;
+let indexCtrl = null;
 const failToastAt = new Map();
-/** 运行中任务 kind -> {stage, startedAt}，总结/解析/指导/测试分别显示。 */
+/** 运行中任务 kind -> {stage, startedAt}，流水线/建索引/测试分别显示。 */
 const activities = new Map();
 let statusTimer = null;
 let lastFailure = null; // {kind, label, message, at}
+/** 世界书索引只留内存（含原文）；标签缓存和触发选择存 chatMetadata。 */
+let worldIndex = [];
+let indexBooksKey = '';
 
 function ensureStatusTimer() {
     if (statusTimer || !activities.size) return;
     statusTimer = setInterval(() => {
-        // 面板关闭或任务全结束就停表，不泄漏定时器
         if (!activities.size || !$('#stml_dialog')?.open) { stopStatusTimer(); return; }
         updateStatusLine();
     }, 1000);
@@ -384,9 +642,10 @@ const isAbortError = (e, ctrl) => Boolean(ctrl?.signal?.aborted) || e?.name === 
 function loadSettings() {
     const ctx = getContext();
     const saved = ctx?.extensionSettings?.[EXT_ID];
-    if (saved && typeof saved === 'object') settings = { ...DEFAULT_SETTINGS, ...saved };
+    if (saved && typeof saved === 'object') settings = migrateSettings(saved);
     else {
-        try { settings = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(EXT_ID) || '{}') }; } catch { /* 默认值 */ }
+        try { settings = migrateSettings(JSON.parse(localStorage.getItem(EXT_ID) || '{}')); }
+        catch { settings = migrateSettings({}); }
     }
     if (ctx?.extensionSettings) ctx.extensionSettings[EXT_ID] = settings;
     return settings;
@@ -402,7 +661,7 @@ function saveSettings() {
     }
 }
 
-/** 当前聊天的档案状态；新聊天天然空白。 */
+/** 当前聊天的状态；新聊天天然空白。旧 worldDigest/guidanceEnabled 保留不报错。 */
 function getState() {
     const ctx = getContext();
     if (!ctx?.chatMetadata) return null;
@@ -412,11 +671,16 @@ function getState() {
     }
     const st = ctx.chatMetadata[META_KEY];
     if (!Array.isArray(st.fingerprints)) st.fingerprints = [];
-    // 世界书选择/提要/指导同样按聊天存：不同故事用不同世界书，删聊天一起删
     if (!Array.isArray(st.worldBooks)) st.worldBooks = [];
-    if (typeof st.worldDigest !== 'string') st.worldDigest = '';
+    if (typeof st.worldDigest !== 'string') st.worldDigest = ''; // 1.1 旧提要，1.2 不再使用
     if (typeof st.guidance !== 'string') st.guidance = '';
-    if (typeof st.guidanceEnabled !== 'boolean') st.guidanceEnabled = false; // 默认关，解析完手动开
+    if (!Array.isArray(st.triggers)) st.triggers = [];
+    if (!st.tagCache || typeof st.tagCache !== 'object') st.tagCache = {};
+    if (typeof st.roundsSinceRun !== 'number') st.roundsSinceRun = 0;
+    if (typeof st.takeoverEnabled !== 'boolean') {
+        // 旧版开过剧情指导的聊天，迁移为接管开；新聊天默认关
+        st.takeoverEnabled = st.guidanceEnabled === true;
+    }
     return st;
 }
 
@@ -425,8 +689,10 @@ async function saveState() {
     try {
         if (typeof ctx?.saveMetadata === 'function') await ctx.saveMetadata();
         else await ctx?.saveChat?.();
-    } catch (e) { console.warn('[st-memory-lite] 保存档案失败', e); }
+    } catch (e) { console.warn('[st-memory-lite] 保存状态失败', e); }
 }
+
+const clampDepth = (v) => Math.max(0, Math.min(50, Number(v) || 0));
 
 function refreshInjection() {
     const ctx = getContext();
@@ -437,12 +703,20 @@ function refreshInjection() {
         ? '以下是本故事的剧情档案（此前剧情的总结），请据此保持人物、关系与心理状态连贯；与最近原文冲突时以原文为准。\n' + archive
         : '';
     // position 1 = IN_CHAT 按深度插入，role 0 = SYSTEM
-    ctx.setExtensionPrompt(EXT_ID, text, 1, Math.max(0, Math.min(50, Number(settings.injectDepth) || 0)), false, 0);
-    const guidance = st?.guidanceEnabled ? buildGuidanceInjection(st.guidance) : '';
-    ctx.setExtensionPrompt(GUIDANCE_KEY, guidance, 1, Math.max(0, Math.min(50, Number(settings.guidanceDepth) || 0)), false, 0);
+    ctx.setExtensionPrompt(EXT_ID, text, 1, clampDepth(settings.injectDepth), false, 0);
+    // 接管总开关关 = 只剩档案：指导与触发都不注入
+    const takeover = Boolean(st?.takeoverEnabled);
+    ctx.setExtensionPrompt(GUIDANCE_KEY, takeover ? buildGuidanceInjection(st.guidance) : '',
+        1, clampDepth(settings.guidanceDepth), false, 0);
+    const inj = takeover ? buildTriggerInjection(worldIndex, st.triggers) : { strong: '', medium: '', weak: '' };
+    // 强深度浅（贴近最新消息、影响大），中/弱依次加深
+    const base = clampDepth(settings.guidanceDepth);
+    ctx.setExtensionPrompt(TRIGGER_KEYS.strong, inj.strong, 1, base, false, 0);
+    ctx.setExtensionPrompt(TRIGGER_KEYS.medium, inj.medium, 1, clampDepth(base + 2), false, 0);
+    ctx.setExtensionPrompt(TRIGGER_KEYS.weak, inj.weak, 1, clampDepth(base + 4), false, 0);
 }
 
-/* ---------------- 总结 API ---------------- */
+/* ---------------- 便宜模型 API ---------------- */
 
 const apiReady = () => Boolean(normalizeApiBase(settings.apiBase) && settings.model?.trim());
 
@@ -452,7 +726,6 @@ async function apiFetch(path, options = {}) {
     const timeoutMs = options.timeout || MODEL_TIMEOUT_MS;
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
-    // 外部取消信号（面板「停止」按钮）与超时信号合并
     const external = options.signal;
     const onExternalAbort = () => ctrl.abort();
     if (external) {
@@ -498,7 +771,7 @@ async function apiFetch(path, options = {}) {
     }
 }
 
-async function callModel(prompt, headings, maxTokens = 2500, signal) {
+async function callModelRaw(prompt, maxTokens = 2500, signal) {
     const json = await apiFetch('/chat/completions', {
         method: 'POST',
         signal,
@@ -509,7 +782,11 @@ async function callModel(prompt, headings, maxTokens = 2500, signal) {
             max_tokens: maxTokens,
         }),
     });
-    return normalizeHeaded(extractContent(json), headings);
+    return stripFences(extractContent(json));
+}
+
+async function callModel(prompt, headings, maxTokens = 2500, signal) {
+    return normalizeHeaded(await callModelRaw(prompt, maxTokens, signal), headings);
 }
 
 /** 调模型并轻校验标题，缺失带纠正提示重试一次；仍不合格抛错，调用方保留旧值。 */
@@ -554,103 +831,16 @@ function applyHide() {
     }
 }
 
-/* ---------------- 总结主流程 ---------------- */
-
-async function summarize({ manual = false } = {}) {
-    if (summarizing) { if (manual) toast('info', '正在总结中，稍等'); return false; }
-    const ctx = getContext();
-    const chat = ctx?.chat;
-    const st = getState();
-    if (!Array.isArray(chat) || !st) return false;
-    if (!apiReady()) {
-        if (manual || !warnedNoConfig) toast('warning', '还没配置总结模型：打开剧情档案面板填 API 地址和模型（不会使用当前聊天模型）');
-        warnedNoConfig = true;
-        return false;
-    }
-    const changedAt = findHistoryChange(chat, st.summarizedUpTo, st.fingerprints);
-    if (changedAt >= 0) {
-        if (manual || !warnedHistory) toast('warning', `检测到第 ${changedAt + 1} 楼起历史有变动，请在面板里重置进度后重新总结`);
-        warnedHistory = true;
-        renderPanel();
-        return false;
-    }
-    const chunk = selectIncremental(chat, st.summarizedUpTo);
-    if (!chunk.text) { if (manual) toast('info', '没有新楼层需要总结'); return false; }
-
-    summarizing = true;
-    summarizeCtrl = new AbortController();
-    const ctrl = summarizeCtrl;
-    setActivity('summarize', '等待总结模型返回');
-    const chatRef = chat;
-    const metaRef = ctx.chatMetadata;
-    let success = false;
-    try {
-        const result = await callChecked(buildPrompt(st.archive, chunk.text, st.worldDigest), HEADINGS, '总结结果', undefined, ctrl.signal,
-            () => setActivity('summarize', '总结结果缺标题，重新等待模型返回'));
-        // 总结期间切了聊天就丢弃，避免写进别的故事
-        if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
-        st.archive = result;
-        st.summarizedUpTo = chunk.lastIndex;
-        for (let i = 0; i <= chunk.lastIndex; i++) {
-            st.fingerprints[i] = isCountable(chat[i]) ? fingerprint(chat[i]?.mes) : null;
-        }
-        st.updatedAt = Date.now();
-        warnedHistory = false;
-        setActivity('summarize', '保存档案中');
-        await saveState();
-        refreshInjection();
-        applyHide();
-        toast('success', `档案已更新，总结到第 ${chunk.lastIndex + 1} 楼`);
-        success = true;
-        clearFailure('summarize');
-        lastSummaryFailAt = 0;
-        failToastAt.delete('summarize');
-        // 指导开关开且有提要时顺带刷新指导；失败不阻塞总结，保留旧指导
-        if (st.guidanceEnabled && st.worldDigest.trim() && !ctrl.signal.aborted) {
-            await generateGuidance({ quiet: true, ctrl }).catch(() => { /* generateGuidance 内部已提示 */ });
-        }
-        return true;
-    } catch (e) {
-        // 失败/取消都进入冷却：绝不自动续跑，冷却期内自动总结跳过，手动不受限
-        lastSummaryFailAt = Date.now();
-        if (isAbortError(e, ctrl)) {
-            noteFailure('summarize', '总结', '已取消，档案和进度未改动');
-            toast('info', '总结已取消，档案和进度未改动');
-        } else {
-            const msg = describeApiError(e);
-            noteFailure('summarize', '总结', msg);
-            failToast('summarize', 'error', '总结失败，进度未推进，5 分钟内不再自动重试（可手动点「立即总结」）：' + msg);
-        }
-        return false;
-    } finally {
-        summarizing = false;
-        if (summarizeCtrl === ctrl) summarizeCtrl = null;
-        clearActivity('summarize');
-        // 积压续跑只在本次成功时触发；失败时进度未推进，续跑必然无限重试
-        const pending = pendingCount(getContext()?.chat || [], getState()?.summarizedUpTo ?? -1);
-        if (settings.autoEnabled && shouldContinueBacklog(success, pending, settings.interval)) {
-            setTimeout(() => summarize(), 500);
-        }
-    }
-}
-
-function maybeAutoSummarize() {
-    if (!settings.autoEnabled || summarizing) return;
-    if (isInCooldown(lastSummaryFailAt)) return; // 失败冷却中，自动总结跳过
-    const st = getState();
-    const chat = getContext()?.chat;
-    if (!st || !Array.isArray(chat)) return;
-    if (pendingCount(chat, st.summarizedUpTo) >= Math.max(1, Number(settings.interval) || 10)) summarize();
-}
-
-/* ---------------- 世界书读取 / 解析 / 指导 ---------------- */
+/* ---------------- 世界书读取 / 索引构建 ---------------- */
 
 /**
  * 列出酒馆已有世界书名。优先 getContext().getWorldInfoNames()（ST 1.18+），
- * 其次 context 上的数组字段，最后读世界书下拉框 DOM；都取不到返回空数组，面板允许手动输入。
+ * 其次 context 数组字段，最后读世界书下拉框 DOM；都取不到返回空数组，面板允许手动输入。
  */
 async function listWorldBookNames() {
     const ctx = getContext();
+    // getWorldInfoNames 读的是内存缓存，新建/导入的世界书要先刷新列表才出现（真机实测）
+    try { if (typeof ctx?.updateWorldInfoList === 'function') await ctx.updateWorldInfoList(); } catch { /* 刷新失败用缓存 */ }
     try {
         if (typeof ctx?.getWorldInfoNames === 'function') {
             const names = await ctx.getWorldInfoNames();
@@ -686,102 +876,360 @@ async function loadWorldBookEntries(name) {
     return data.entries;
 }
 
-async function parseWorldBooks() {
-    if (parsingWorld) { toast('info', '正在解析世界书，稍等'); return false; }
+const booksKeyOf = (st) => JSON.stringify(st?.worldBooks || []);
+
+/**
+ * 确保内存索引可用：选书变了或 force 时重读世界书建本地索引；
+ * 条目 > TAG_THRESHOLD 且允许打标签时，给没缓存标签（按条目指纹）的条目
+ * 分块打标签，改过的条目指纹变了自然重打。打标签失败不抛错，降级用本地目录。
+ * 返回 {index, tagError}；读世界书失败抛错，调用方决定降级还是报错。
+ */
+async function ensureIndex({ tag = false, force = false, ctrl = null, kind = 'index' } = {}) {
     const st = getState();
-    if (!st) return false;
-    if (!apiReady()) { noteFailure('parse', '解析', '还没配置总结模型：先填 API 地址和模型'); toast('warning', '还没配置总结模型：先填 API 地址和模型（解析也用便宜模型，不用主模型）'); return false; }
-    if (!st.worldBooks.length) { noteFailure('parse', '解析', '还没勾选世界书'); toast('warning', '先勾选至少一本世界书'); return false; }
-    parsingWorld = true;
-    parseCtrl = new AbortController();
-    const ctrl = parseCtrl;
-    setActivity('parse', '读取世界书');
-    const metaRef = getContext()?.chatMetadata;
-    try {
-        const blocks = [];
+    if (!st) return { index: [], tagError: '' };
+    const key = booksKeyOf(st);
+    if (force || key !== indexBooksKey || !worldIndex.length) {
+        const books = [];
         for (let i = 0; i < st.worldBooks.length; i++) {
             const name = st.worldBooks[i];
-            if (ctrl.signal.aborted) throw new DOMException('已取消', 'AbortError');
-            setActivity('parse', `读取世界书《${name}》（${i + 1}/${st.worldBooks.length}）`);
-            blocks.push(...formatWorldEntries(name, await loadWorldBookEntries(name)));
+            if (ctrl?.signal?.aborted) throw new DOMException('已取消', 'AbortError');
+            setActivity(kind, `建索引：读取世界书《${name}》（${i + 1}/${st.worldBooks.length}）`);
+            books.push({ name, entries: await loadWorldBookEntries(name) });
         }
-        if (!blocks.length) throw new Error('所选世界书没有可用条目（可能全被禁用或内容为空）');
-        const chunks = chunkBlocks(blocks);
-        const partials = [];
+        worldIndex = buildWorldIndex(books);
+        indexBooksKey = key;
+        renderIndexList(true);
+    }
+    let tagError = '';
+    const needTag = worldIndex.filter((e) => !st.tagCache[e.fingerprint]);
+    if (tag && worldIndex.length > TAG_THRESHOLD && needTag.length && apiReady()) {
+        const blocks = formatTagBlocks(needTag);
+        const chunks = chunkBlocks(blocks, 10000);
+        const validIds = new Set(needTag.map((e) => e.id));
+        let tagged = 0;
         for (let i = 0; i < chunks.length; i++) {
-            setActivity('parse', `解析第 ${i + 1}/${chunks.length} 块，等待模型返回`);
-            partials.push(await callChecked(buildDigestPrompt(chunks[i]), DIGEST_HEADINGS, '提要', 3000, ctrl.signal,
-                () => setActivity('parse', `第 ${i + 1}/${chunks.length} 块结果缺标题，重新等待模型返回`)));
+            if (ctrl?.signal?.aborted) throw new DOMException('已取消', 'AbortError');
+            setActivity(kind, `打标签 ${i + 1}/${chunks.length}，等待模型返回`);
+            try {
+                const parsed = parseTagLines(await callModelRaw(buildTagPrompt(chunks[i]), 1500, ctrl?.signal), validIds);
+                for (const e of needTag) {
+                    if (parsed[e.id] && !st.tagCache[e.fingerprint]) {
+                        st.tagCache[e.fingerprint] = parsed[e.id];
+                        tagged++;
+                    }
+                }
+            } catch (e) {
+                if (isAbortError(e, ctrl)) throw e;
+                tagError = describeApiError(e); // 降级：已打的保留，没打的用本地目录，不再逐块重试
+                break;
+            }
         }
-        if (partials.length > 1) setActivity('parse', '合并提要，等待模型返回');
-        const digest = partials.length === 1
-            ? partials[0]
-            : await callChecked(buildDigestPrompt(partials.join('\n\n---\n\n'), { merge: true }), DIGEST_HEADINGS, '合并提要', 3000, ctrl.signal,
-                () => setActivity('parse', '合并结果缺标题，重新等待模型返回'));
-        if (getContext()?.chatMetadata !== metaRef) return false; // 解析期间切了聊天，丢弃
-        st.worldDigest = digest;
-        setActivity('parse', '保存提要中');
-        await saveState();
-        clearFailure('parse');
-        failToastAt.delete('parse');
-        toast('success', `世界书提要已生成（${st.worldBooks.length} 本、${blocks.length} 条有效条目）`);
+        if (tagged) {
+            setActivity(kind, '保存索引标签中');
+            await saveState();
+            renderIndexList(true);
+        }
+    }
+    return { index: worldIndex, tagError };
+}
+
+/** 选书/打开接管/手动重建时建索引；接管关时只建本地索引预览，不花模型钱打标签。 */
+async function buildIndexOnly({ manual = false } = {}) {
+    if (indexBuilding || pipelineRunning) { if (manual) toast('info', '正在忙，稍等'); return false; }
+    const st = getState();
+    if (!st) return false;
+    if (!st.worldBooks.length) {
+        if (manual) toast('warning', '先勾选至少一本世界书');
+        worldIndex = []; indexBooksKey = booksKeyOf(st); renderIndexList(true);
+        return false;
+    }
+    indexBuilding = true;
+    indexCtrl = new AbortController();
+    const ctrl = indexCtrl;
+    setActivity('index', '建索引');
+    try {
+        const { index, tagError } = await ensureIndex({ tag: st.takeoverEnabled, force: manual, ctrl, kind: 'index' });
+        refreshInjection();
+        if (tagError) {
+            noteFailure('index', '打标签', tagError + '（已降级用本地目录）');
+            failToast('index', 'warning', '打标签失败，已降级用本地目录，不会自动重试：' + tagError);
+        } else {
+            clearFailure('index');
+            failToastAt.delete('index');
+        }
+        const tagged = index.filter((e) => st.tagCache[e.fingerprint]).length;
+        toast('success', `索引已建：${st.worldBooks.length} 本书共 ${index.length} 条${index.length > TAG_THRESHOLD ? `，已打标签 ${tagged} 条` : ''}`);
         return true;
     } catch (e) {
         if (isAbortError(e, ctrl)) {
-            noteFailure('parse', '解析', '已取消，提要未改动');
-            toast('info', '世界书解析已取消，提要未改动');
+            noteFailure('index', '建索引', '已取消');
+            toast('info', '建索引已取消');
         } else {
             const msg = describeApiError(e);
-            noteFailure('parse', '解析', msg);
-            failToast('parse', 'error', '解析世界书失败，已保留原提要，不会自动重试：' + msg);
+            noteFailure('index', '建索引', msg);
+            failToast('index', 'error', '建索引失败，不会自动重试：' + msg);
         }
         return false;
     } finally {
-        parsingWorld = false;
-        if (parseCtrl === ctrl) parseCtrl = null;
-        clearActivity('parse');
+        indexBuilding = false;
+        if (indexCtrl === ctrl) indexCtrl = null;
+        clearActivity('index');
     }
 }
 
-async function generateGuidance({ quiet = false, ctrl: externalCtrl = null } = {}) {
-    if (generatingGuidance) { if (!quiet) toast('info', '正在生成指导，稍等'); return false; }
+/** 启动/切聊天/开面板时静默补本地索引（不打标签不花钱），让触发注入和索引列表可用。 */
+async function ensureLocalIndexQuiet() {
     const st = getState();
-    if (!st) return false;
-    if (!apiReady()) { if (!quiet) { noteFailure('guidance', '生成指导', '还没配置总结模型'); toast('warning', '还没配置总结模型'); } return false; }
-    if (!st.worldDigest.trim()) { if (!quiet) { noteFailure('guidance', '生成指导', '还没有世界书提要，先解析世界书'); toast('warning', '先解析世界书生成提要，指导要依据提要'); } return false; }
-    generatingGuidance = true;
-    const ctrl = externalCtrl || new AbortController();
-    guidanceCtrl = ctrl;
-    const actKind = externalCtrl ? 'summarize' : 'guidance';
-    setActivity(actKind, '生成剧情指导，等待模型返回');
-    const metaRef = getContext()?.chatMetadata;
+    if (!st?.takeoverEnabled || !st.worldBooks.length || pipelineRunning || indexBuilding) return;
+    if (worldIndex.length && indexBooksKey === booksKeyOf(st)) return;
+    indexBuilding = true;
     try {
-        const guidance = await callChecked(buildGuidancePrompt(st.worldDigest, st.archive), GUIDANCE_HEADINGS, '剧情指导', 1200, ctrl.signal,
-            () => setActivity(actKind, '指导结果缺标题，重新等待模型返回'));
-        if (getContext()?.chatMetadata !== metaRef) return false;
-        st.guidance = guidance; // 新指导替换旧的，旧指导自动过期
-        setActivity(actKind, '保存指导中');
+        await ensureIndex({ tag: false, kind: 'index' });
+        refreshInjection();
+        renderPanel();
+    } catch (e) {
+        console.warn('[st-memory-lite] 本地索引加载失败', e);
+    } finally {
+        indexBuilding = false;
+        clearActivity('index');
+    }
+}
+
+/* ---------------- 流水线 ---------------- */
+
+/** 把解析合格的触发/指导写进状态；不合格的部分保留旧值。返回接受情况。 */
+function applySelection(st, parsed, index) {
+    const accepted = { triggers: false, guidance: false };
+    if (parsed.triggersOk) {
+        st.triggers = enrichTriggers(applyConstantTriggers(parsed.triggers, index, settings.constantWeight), index);
+        accepted.triggers = true;
+    }
+    if (parsed.guidanceOk) {
+        st.guidance = parsed.guidance;
+        accepted.guidance = true;
+    }
+    return accepted;
+}
+
+/**
+ * 后台流水线：总结档案 + 选触发条目 + 剧情指导。
+ * 模式 B（默认）：先总结并落盘，再选条目+指导——第二步失败档案也已更新，触发/指导沿用旧值。
+ * 模式 A：一次调用全干；档案不合格重试一次仍不合格则全保留不推进，
+ * 档案合格则接受档案，触发/指导哪部分合格接受哪部分，不合格沿用旧值。
+ * 接管关或没选书：只总结。无新楼层但接管开：只重选条目+指导。
+ * 失败/取消进入 5 分钟冷却、轮次不清零、绝不自动续跑；手动运行不受冷却限制。
+ */
+async function runPipeline({ manual = false, continuation = false } = {}) {
+    if (pipelineRunning || indexBuilding) { if (manual) toast('info', '流水线正在运行，稍等'); return false; }
+    const ctx = getContext();
+    const chat = ctx?.chat;
+    const st = getState();
+    if (!Array.isArray(chat) || !st) return false;
+    if (!apiReady()) {
+        if (manual || !warnedNoConfig) toast('warning', '还没配置便宜模型：打开剧情档案面板填 API 地址和模型（不会使用当前聊天模型）');
+        warnedNoConfig = true;
+        return false;
+    }
+    const changedAt = findHistoryChange(chat, st.summarizedUpTo, st.fingerprints);
+    if (changedAt >= 0) {
+        if (manual || !warnedHistory) toast('warning', `检测到第 ${changedAt + 1} 楼起历史有变动，请在面板里重置进度后重新运行`);
+        warnedHistory = true;
+        renderPanel();
+        return false;
+    }
+    const chunk = selectIncremental(chat, st.summarizedUpTo);
+    if (!chunk.text && chunk.indices.length) {
+        // 新楼层全是空内容：没什么可总结，直接推进进度，免得反复处理
+        st.summarizedUpTo = chunk.lastIndex;
+        for (let i = 0; i <= chunk.lastIndex; i++) {
+            st.fingerprints[i] = isCountable(chat[i]) ? fingerprint(chat[i]?.mes) : null;
+        }
+        saveState();
+    }
+    const takeover = st.takeoverEnabled && st.worldBooks.length > 0;
+    if (!chunk.text && !takeover) {
+        if (manual) toast('info', st.takeoverEnabled ? '没有新楼层，且还没选世界书' : '没有新楼层需要总结');
+        return false;
+    }
+
+    pipelineRunning = true;
+    pipelineCtrl = new AbortController();
+    const ctrl = pipelineCtrl;
+    const chatRef = chat;
+    const metaRef = ctx.chatMetadata;
+    const roundsAtStart = continuation ? 0 : st.roundsSinceRun;
+    const pendingBefore = pendingCount(chat, st.summarizedUpTo);
+    const chunkCapped = pendingBefore > chunk.indices.length;
+    let success = false;
+    let archiveUpdated = false;
+    try {
+        // 1. 索引（接管时）：读不到书/打标签失败都降级，不阻塞总结
+        let index = [];
+        let indexOk = false;
+        if (takeover) {
+            try {
+                const r = await ensureIndex({ tag: true, ctrl, kind: 'pipeline' });
+                index = r.index;
+                indexOk = index.length > 0;
+                if (!indexOk) {
+                    noteFailure('index', '建索引', '所选世界书没有可用条目（可能全被禁用或内容为空）');
+                } else if (r.tagError) {
+                    noteFailure('index', '打标签', r.tagError + '（已降级用本地目录选条目）');
+                    failToast('index', 'warning', '打标签失败，已降级用本地目录选条目：' + r.tagError);
+                } else {
+                    clearFailure('index');
+                    failToastAt.delete('index');
+                }
+            } catch (e) {
+                if (isAbortError(e, ctrl)) throw e;
+                const msg = describeApiError(e);
+                noteFailure('index', '建索引', msg + '（本轮只总结，触发沿用上一轮）');
+                failToast('index', 'warning', '建索引失败，本轮只总结，触发沿用上一轮：' + msg);
+            }
+        }
+        const doSelect = takeover && indexOk;
+        const validIds = index.map((e) => e.id);
+        let partialWarning = '';
+
+        if (doSelect && chunk.text && settings.pipelineMode === 'A') {
+            // 模式 A：一次调用全干
+            setActivity('pipeline', '总结+选条目+指导（模式A），等待模型返回');
+            const prompt = buildCombinedPrompt({
+                catalog: formatCatalog(index, st.tagCache), oldArchive: st.archive, newText: chunk.text,
+            });
+            let parsed = parseCombinedOutput(await callModelRaw(prompt, 3000, ctrl.signal), validIds);
+            if (!parsed.archiveOk) {
+                setActivity('pipeline', '档案部分不合格，重新等待模型返回');
+                parsed = parseCombinedOutput(await callModelRaw(prompt
+                    + '\n\n注意：上次输出档案部分缺少必需标题。这次必须完整输出六个档案标题、【触发条目】行和三栏指导。',
+                    3000, ctrl.signal), validIds);
+            }
+            if (!parsed.archiveOk) throw new Error('总结结果缺少档案标题，已保留原有档案和进度');
+            if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
+            st.archive = parsed.archive;
+            archiveUpdated = true;
+            const accepted = applySelection(st, parsed, index);
+            if (!accepted.triggers || !accepted.guidance) {
+                partialWarning = '档案已更新，但' + (!accepted.triggers && !accepted.guidance
+                    ? '触发清单和指导都不合格，已沿用上一轮'
+                    : !accepted.triggers ? '触发清单无有效编号，已沿用上一轮触发' : '指导不合格，已沿用上一轮指导');
+            }
+        } else {
+            // 模式 B / 只总结 / 无新楼层只重选：先总结落盘，再选条目+指导
+            if (chunk.text) {
+                setActivity('pipeline', '总结档案，等待模型返回');
+                const result = await callChecked(buildPrompt(st.archive, chunk.text), HEADINGS, '总结结果', undefined, ctrl.signal,
+                    () => setActivity('pipeline', '总结结果缺标题，重新等待模型返回'));
+                if (getContext()?.chat !== chatRef || getContext()?.chatMetadata !== metaRef) return false;
+                st.archive = result;
+                archiveUpdated = true;
+                // 先推进进度落盘：后面选条目失败/取消，档案也不丢
+                st.summarizedUpTo = chunk.lastIndex;
+                for (let i = 0; i <= chunk.lastIndex; i++) {
+                    st.fingerprints[i] = isCountable(chat[i]) ? fingerprint(chat[i]?.mes) : null;
+                }
+                st.updatedAt = Date.now();
+                warnedHistory = false;
+                setActivity('pipeline', '保存档案中');
+                await saveState();
+                refreshInjection();
+                applyHide();
+            }
+            if (doSelect) {
+                setActivity('pipeline', '选条目+指导，等待模型返回');
+                const prompt = buildSelectionPrompt({
+                    catalog: formatCatalog(index, st.tagCache),
+                    archive: st.archive,
+                    recentText: recentCleanText(chat, 6),
+                });
+                let parsed = parseSelectionOutput(await callModelRaw(prompt, 800, ctrl.signal), validIds);
+                if (!parsed.triggersOk && !parsed.guidanceOk) {
+                    setActivity('pipeline', '触发清单和指导都不合格，重新等待模型返回');
+                    parsed = parseSelectionOutput(await callModelRaw(prompt
+                        + '\n\n注意：上次输出格式不合格。第一行必须是【触发条目】编号:强 编号:中 …，然后是三栏指导标题。',
+                        800, ctrl.signal), validIds);
+                }
+                if (getContext()?.chatMetadata !== metaRef) return false;
+                if (!parsed.triggersOk && !parsed.guidanceOk) {
+                    // 沿用上一轮触发与指导；按失败处理进冷却，防每轮重复花钱重试
+                    throw new Error('选条目结果无有效编号且指导不合格，已沿用上一轮触发与指导');
+                }
+                const accepted = applySelection(st, parsed, index);
+                if (!accepted.triggers || !accepted.guidance) {
+                    partialWarning = !accepted.triggers
+                        ? '触发清单无有效编号，已沿用上一轮触发（指导已更新）'
+                        : '指导不合格，已沿用上一轮指导（触发已更新）';
+                }
+            }
+        }
+
+        if (archiveUpdated && settings.pipelineMode === 'A' && doSelect && chunk.text) {
+            st.summarizedUpTo = chunk.lastIndex;
+            for (let i = 0; i <= chunk.lastIndex; i++) {
+                st.fingerprints[i] = isCountable(chat[i]) ? fingerprint(chat[i]?.mes) : null;
+            }
+            st.updatedAt = Date.now();
+            warnedHistory = false;
+        }
+        st.roundsSinceRun = Math.max(0, st.roundsSinceRun - roundsAtStart);
+        setActivity('pipeline', '保存中');
         await saveState();
         refreshInjection();
-        clearFailure('guidance');
-        failToastAt.delete('guidance');
-        if (!quiet) toast('success', '剧情指导已生成');
+        applyHide();
+        success = true;
+        clearFailure('pipeline');
+        lastFailAt = 0;
+        failToastAt.delete('pipeline');
+        const parts = [];
+        if (archiveUpdated) parts.push(`档案更新到第 ${chunk.lastIndex + 1} 楼`);
+        if (doSelect) parts.push(`本轮触发 ${resolveTriggers(index, st.triggers).length} 条`);
+        toast('success', '流水线完成：' + (parts.join('，') || '已刷新'));
+        if (partialWarning) {
+            noteFailure('pipeline', '流水线', partialWarning);
+            failToast('pipeline-partial', 'warning', partialWarning);
+        }
         return true;
     } catch (e) {
+        lastFailAt = Date.now(); // 失败/取消都进冷却：绝不自动续跑，手动不受限
         if (isAbortError(e, ctrl)) {
-            noteFailure('guidance', '生成指导', '已取消，旧指导未改动');
-            toast('info', '剧情指导生成已取消，旧指导未改动');
+            const msg = archiveUpdated ? '已取消（档案已更新，触发与指导沿用上一轮）' : '已取消，档案和进度未改动';
+            noteFailure('pipeline', '流水线', msg);
+            toast('info', '流水线' + msg);
         } else {
             const msg = describeApiError(e);
-            noteFailure('guidance', '生成指导', msg);
-            failToast('guidance', 'warning', '生成剧情指导失败，已保留旧指导，不会自动重试：' + msg);
+            noteFailure('pipeline', '流水线', msg);
+            failToast('pipeline', 'error',
+                `流水线失败${archiveUpdated ? '（档案已更新）' : '，进度未推进'}，5 分钟内不再自动重试（可手动点「立即运行流水线」）：` + msg);
         }
         return false;
     } finally {
-        generatingGuidance = false;
-        if (guidanceCtrl === ctrl) guidanceCtrl = null;
-        if (!externalCtrl) clearActivity('guidance'); else renderPanel();
+        pipelineRunning = false;
+        if (pipelineCtrl === ctrl) pipelineCtrl = null;
+        clearActivity('pipeline');
+        renderPanel();
+        // 积压续跑只在本次成功且增量被截断时触发；失败绝不续跑
+        const pending = pendingCount(getContext()?.chat || [], getState()?.summarizedUpTo ?? -1);
+        if (settings.autoEnabled && archiveUpdated && shouldContinueBacklog(success, pending, chunkCapped)) {
+            setTimeout(() => runPipeline({ continuation: true }), 500);
+        }
     }
+}
+
+/** AI 回复一轮：轮次 +1，够间隔且不在冷却就自动跑流水线。 */
+function onAiReply(mesId) {
+    const st = getState();
+    const chat = getContext()?.chat;
+    if (!st || !Array.isArray(chat)) return;
+    const m = typeof mesId === 'number' ? chat[mesId] : null;
+    if (m && (m.is_user || m.is_system)) return; // 只数 AI 回复轮次
+    st.roundsSinceRun += 1;
+    saveState(); // 轮次计数落盘，刷新页面不清零
+    refreshInjection();
+    if (shouldRunPipeline({
+        autoEnabled: settings.autoEnabled, running: pipelineRunning || indexBuilding,
+        roundsSinceRun: st.roundsSinceRun, intervalRounds: settings.intervalRounds, failedAt: lastFailAt,
+    })) runPipeline();
+    renderPanel();
 }
 
 /* ---------------- 面板 ---------------- */
@@ -798,16 +1246,16 @@ function panelHtml() {
         检测到已总结楼层被编辑或删除，档案可能与原文对不上。
         <button id="stml_reset_progress" type="button">从变动点前重新总结</button>
       </div>
-      <textarea id="stml_archive" rows="14" placeholder="档案是空的。配置好总结模型后，聊满间隔楼层会自动总结，也可以点「立即总结」。"></textarea>
+      <textarea id="stml_archive" rows="12" placeholder="档案是空的。配置好便宜模型后，流水线会按轮次自动总结，也可以点「立即运行流水线」。"></textarea>
       <div class="stml_row">
-        <button id="stml_summarize" type="button">立即总结</button>
+        <button id="stml_run_pipeline" type="button">立即运行流水线</button>
         <button id="stml_save_archive" type="button">保存档案修改</button>
         <button id="stml_export" type="button">导出</button>
         <button id="stml_import_btn" type="button">导入</button>
         <input id="stml_import" type="file" accept=".txt,text/plain" hidden>
         <button id="stml_clear" type="button" class="stml_danger">清空本聊天档案</button>
       </div>
-      <fieldset><legend>总结模型（单独配置，不用主模型额度）</legend>
+      <fieldset><legend>便宜模型（单独配置，不用主模型额度）</legend>
         <label>API 地址<input id="stml_api_base" type="text" placeholder="https://example.com/v1"></label>
         <label>API Key<input id="stml_api_key" type="password" autocomplete="off"></label>
         <label>模型<input id="stml_model" type="text" list="stml_models" placeholder="便宜小模型即可"><datalist id="stml_models"></datalist></label>
@@ -816,38 +1264,55 @@ function panelHtml() {
           <button id="stml_test" type="button">测试连接</button>
         </div>
       </fieldset>
-      <fieldset><legend>世界书与剧情指导</legend>
-        <div class="stml_hint">勾选要喂给本插件的世界书（按本聊天存，不影响酒馆自己的世界书触发）。</div>
+      <fieldset><legend>世界书接管（动态触发）</legend>
+        <label class="stml_check"><input id="stml_takeover" type="checkbox">接管世界书触发（按本聊天存，默认关）</label>
+        <div class="stml_hint">打开后由插件按剧情从所选世界书里选条目、按强/中/弱注入原文，并生成剧情指导。
+        建议同时在酒馆里关掉这些书的原生触发（从全局/角色世界书里移除或禁用），否则同一条目可能双份注入。
+        关掉接管 = 只剩档案注入，触发与指导都不注入。</div>
+        <div class="stml_hint">勾选要接管的世界书（可多选）：</div>
         <div id="stml_world_list" class="stml_world_list">正在读取世界书列表…</div>
         <div class="stml_row">
           <input id="stml_world_manual" type="text" placeholder="列表里没有？手动输入世界书名">
           <button id="stml_world_add" type="button">添加</button>
           <button id="stml_world_refresh" type="button">刷新列表</button>
+          <button id="stml_rebuild_index" type="button">重建索引</button>
         </div>
+        <div id="stml_index_hint" class="stml_hint"></div>
+        <div id="stml_trigger_summary" class="stml_trigger_summary"></div>
+        <div id="stml_index_list" class="stml_index_list"></div>
+        <div class="stml_hint">在索引列表里手动改权重立即注入生效；下次流水线自动选择会覆盖手动改动。</div>
+        <div id="stml_legacy_digest" class="stml_hint" hidden>检测到旧版（1.1）世界书提要数据：已保留但不再使用，动态触发直接读世界书原文。</div>
+        <label>剧情指导<textarea id="stml_guidance" rows="5" placeholder="流水线在接管开启时自动生成；可编辑，删除后本轮不再注入（下次流水线会重新生成）。"></textarea></label>
         <div class="stml_row">
-          <button id="stml_parse_world" type="button">解析世界书</button>
-        </div>
-        <label>世界书提要<textarea id="stml_digest" rows="8" placeholder="解析后提要会出现在这里，可手动修改。"></textarea></label>
-        <div class="stml_row">
-          <button id="stml_save_digest" type="button">保存提要修改</button>
-          <button id="stml_clear_digest" type="button" class="stml_danger">清空提要</button>
-        </div>
-        <label class="stml_check"><input id="stml_guidance_on" type="checkbox">启用剧情指导注入（软建议，你的输入优先；默认关）</label>
-        <label>剧情指导<textarea id="stml_guidance" rows="5" placeholder="每次总结后自动刷新，也可手动生成；可编辑，删除后不再注入。"></textarea></label>
-        <div class="stml_row">
-          <button id="stml_gen_guidance" type="button">生成指导</button>
           <button id="stml_save_guidance" type="button">保存指导修改</button>
           <button id="stml_delete_guidance" type="button" class="stml_danger">删除指导</button>
         </div>
       </fieldset>
-      <fieldset><legend>设置</legend>
-        <label class="stml_check"><input id="stml_auto" type="checkbox">自动总结</label>
-        <label>每几楼总结一次<input id="stml_interval" type="number" min="1" max="200"></label>
+      <fieldset><legend>流水线设置</legend>
+        <label class="stml_check"><input id="stml_auto" type="checkbox">自动运行流水线</label>
+        <div class="stml_radio_row">每几轮运行一次：
+          <label><input type="radio" name="stml_interval_choice" value="1">1轮</label>
+          <label><input type="radio" name="stml_interval_choice" value="2">2轮</label>
+          <label><input type="radio" name="stml_interval_choice" value="3">3轮</label>
+          <label><input type="radio" name="stml_interval_choice" value="custom">自定义</label>
+          <input id="stml_interval_custom" type="number" min="1" max="100"> 轮
+        </div>
+        <div class="stml_hint">1 轮 = 一轮 AI 回复（你发一句、AI 回一句算 1 轮），和旧版「每几楼」不同；旧设置大于 3 楼已自动重置为 2 轮。</div>
+        <div class="stml_radio_row">调用模式：
+          <label><input type="radio" name="stml_pipeline_mode" value="A">A 一次调用全干（省钱）</label>
+          <label><input type="radio" name="stml_pipeline_mode" value="B">B 两次调用（先总结再选条目+指导，默认更稳）</label>
+        </div>
+        <label>常驻条目权重
+          <select id="stml_constant_weight">
+            <option value="strong">强</option><option value="medium">中</option>
+            <option value="weak">弱</option><option value="none">不强制</option>
+          </select>
+        </label>
         <label class="stml_check"><input id="stml_inject" type="checkbox">注入档案到上下文</label>
-        <label>注入深度<input id="stml_depth" type="number" min="0" max="50"></label>
+        <label>档案注入深度<input id="stml_depth" type="number" min="0" max="50"></label>
+        <label>指导与强触发注入深度（中/弱自动更深）<input id="stml_guidance_depth" type="number" min="0" max="50"></label>
         <label class="stml_check"><input id="stml_hide" type="checkbox">隐藏已总结的旧楼层（省 token）</label>
         <label>保留最近几楼原文<input id="stml_keep" type="number" min="0" max="200"></label>
-        <label>剧情指导注入深度<input id="stml_guidance_depth" type="number" min="0" max="50"></label>
       </fieldset>
     </div></dialog>`;
 }
@@ -859,14 +1324,100 @@ function statusText() {
     const pending = st ? pendingCount(chat, st.summarizedUpTo) : 0;
     const lines = [...activities.values()].map((a) => formatStageText(a.stage, a.startedAt));
     if (!lines.length && lastFailure) lines.push(formatLastFailure(lastFailure));
-    lines.push(`已总结到第 ${(st?.summarizedUpTo ?? -1) + 1} 楼 · 待总结 ${pending} 楼 · 距下次自动总结还差 ${Math.max(0, settings.interval - pending)} 楼${apiReady() ? '' : ' · 未配置总结模型'}`);
+    const trig = st ? resolveTriggers(worldIndex, st.triggers).length : 0;
+    lines.push(`已总结到第 ${(st?.summarizedUpTo ?? -1) + 1} 楼 · 待总结 ${pending} 楼 · `
+        + `已过 ${st?.roundsSinceRun ?? 0}/${settings.intervalRounds} 轮 · 模式${settings.pipelineMode} · `
+        + `接管${st?.takeoverEnabled ? `开（本轮触发 ${trig} 条）` : '关'}${apiReady() ? '' : ' · 未配置便宜模型'}`);
     return lines.join('\n');
 }
 
-/** 每秒只刷状态行，不整面板重渲染。 */
 function updateStatusLine() {
     const el = $('#stml_status');
     if (el) el.textContent = statusText();
+}
+
+function triggerSummaryText() {
+    const st = getState();
+    if (!st?.takeoverEnabled) return '接管未开启：只注入档案。';
+    const resolved = resolveTriggers(worldIndex, st.triggers);
+    if (!resolved.length) {
+        return st.triggers.length
+            ? '本轮触发：索引未加载，注入暂不可用（点「重建索引」或等下次流水线）。'
+            : '本轮触发：无（等流水线选条目，或在下面索引里手动选）。';
+    }
+    return '本轮触发：' + resolved.map((t) => `${t.id}:${WEIGHT_LABEL[t.weight]}（${t.entry.title}）`).join(' ');
+}
+
+let indexListSignature = '';
+
+/** 索引列表：编号 标题 类型/常驻 长度 本轮权重下拉。签名没变不重渲染，防丢焦点。 */
+function renderIndexList(force = false) {
+    const box = $('#stml_index_list');
+    if (!box) return;
+    const st = getState();
+    const signature = JSON.stringify([
+        indexBooksKey, worldIndex.map((e) => e.fingerprint),
+        worldIndex.filter((e) => st?.tagCache[e.fingerprint]).length,
+        Boolean(st?.takeoverEnabled),
+    ]);
+    const hint = $('#stml_index_hint');
+    if (hint) {
+        if (!st?.worldBooks.length) hint.textContent = '还没选世界书。';
+        else if (!worldIndex.length) hint.textContent = st.takeoverEnabled
+            ? '索引还没建：打开接管/选书后会自动建，也可以点「重建索引」。'
+            : '接管未开启：打开接管后自动建索引（选书后也可点「重建索引」预览本地目录）。';
+        else {
+            const tagged = worldIndex.filter((e) => st.tagCache[e.fingerprint]).length;
+            hint.textContent = `索引共 ${worldIndex.length} 条`
+                + (worldIndex.length > TAG_THRESHOLD
+                    ? (apiReady() ? `，已打标签 ${tagged} 条（按条目指纹缓存，改了才重打）` : '，未配置模型只建本地索引、不打标签')
+                    : `（不超过 ${TAG_THRESHOLD} 条，只用本地目录不打标签）`);
+        }
+    }
+    if (!force && signature === indexListSignature) { syncTriggerSelects(); return; }
+    indexListSignature = signature;
+    if (!worldIndex.length) { box.innerHTML = ''; return; }
+    const resolved = new Map(resolveTriggers(worldIndex, st?.triggers || []).map((t) => [t.id, t.weight]));
+    const disabled = st?.takeoverEnabled ? '' : 'disabled';
+    box.innerHTML = worldIndex.map((e) => {
+        const tag = st?.tagCache[e.fingerprint];
+        const meta = [e.constant ? '常驻' : '', tag ? `类型:${tag.type}` : '', `${e.length}字`].filter(Boolean).join(' · ');
+        const cur = resolved.get(e.id) || '';
+        return `<div class="stml_index_row">
+          <span class="stml_index_main">#${e.id} ${esc(e.title)} <span class="stml_hint">《${esc(e.book)}》 ${esc(meta)}</span></span>
+          <select data-trigger-id="${e.id}" ${disabled} title="本轮权重">
+            <option value="" ${cur === '' ? 'selected' : ''}>不触发</option>
+            ${WEIGHTS.map((w) => `<option value="${w}" ${cur === w ? 'selected' : ''}>${WEIGHT_LABEL[w]}</option>`).join('')}
+          </select>
+        </div>`;
+    }).join('');
+    box.querySelectorAll('select[data-trigger-id]').forEach((sel) => {
+        sel.addEventListener('change', async () => {
+            const state = getState();
+            const entry = worldIndex.find((e) => e.id === Number(sel.dataset.triggerId));
+            if (!state || !entry) return;
+            state.triggers = state.triggers.filter((t) => !(t.book === entry.book && String(t.uid) === String(entry.uid)));
+            if (sel.value) {
+                state.triggers.push({ id: entry.id, weight: sel.value, book: entry.book, uid: entry.uid, fp: entry.fingerprint });
+            }
+            await saveState();
+            refreshInjection(); // 手动改动立即注入生效
+            renderPanel();
+        });
+    });
+}
+
+/** 触发变化时同步下拉值（不整表重渲染）；正在操作的下拉不动。 */
+function syncTriggerSelects() {
+    const box = $('#stml_index_list');
+    if (!box) return;
+    const st = getState();
+    const resolved = new Map(resolveTriggers(worldIndex, st?.triggers || []).map((t) => [t.id, t.weight]));
+    box.querySelectorAll('select[data-trigger-id]').forEach((sel) => {
+        if (document.activeElement === sel) return;
+        sel.value = resolved.get(Number(sel.dataset.triggerId)) || '';
+        sel.disabled = !st?.takeoverEnabled;
+    });
 }
 
 function renderPanel() {
@@ -879,18 +1430,19 @@ function renderPanel() {
     $('#stml_history_warn').hidden = changedAt < 0;
     const ta = $('#stml_archive');
     if (document.activeElement !== ta) ta.value = st?.archive || '';
-    const sumBtn = $('#stml_summarize');
-    if (sumBtn) sumBtn.textContent = summarizing ? '停止总结' : '立即总结';
-    const digestTa = $('#stml_digest');
-    if (digestTa && document.activeElement !== digestTa) digestTa.value = st?.worldDigest || '';
+    const runBtn = $('#stml_run_pipeline');
+    if (runBtn) runBtn.textContent = pipelineRunning ? '停止流水线' : '立即运行流水线';
+    const idxBtn = $('#stml_rebuild_index');
+    if (idxBtn) idxBtn.textContent = indexBuilding ? '停止建索引' : '重建索引';
     const guidanceTa = $('#stml_guidance');
     if (guidanceTa && document.activeElement !== guidanceTa) guidanceTa.value = st?.guidance || '';
-    const guidanceOn = $('#stml_guidance_on');
-    if (guidanceOn) guidanceOn.checked = Boolean(st?.guidanceEnabled);
-    const parseBtn = $('#stml_parse_world');
-    if (parseBtn) parseBtn.textContent = parsingWorld ? '停止解析' : '解析世界书';
-    const genBtn = $('#stml_gen_guidance');
-    if (genBtn) genBtn.textContent = generatingGuidance ? '停止生成' : '生成指导';
+    const takeover = $('#stml_takeover');
+    if (takeover && document.activeElement !== takeover) takeover.checked = Boolean(st?.takeoverEnabled);
+    const legacy = $('#stml_legacy_digest');
+    if (legacy) legacy.hidden = !st?.worldDigest?.trim();
+    const summary = $('#stml_trigger_summary');
+    if (summary) summary.textContent = triggerSummaryText();
+    renderIndexList();
 }
 
 /** 渲染世界书多选列表；已选但不在酒馆列表里的（手动添加）也显示。 */
@@ -917,7 +1469,13 @@ async function renderWorldList() {
             state.worldBooks = input.checked
                 ? [...new Set([...state.worldBooks, name])]
                 : state.worldBooks.filter((n) => n !== name);
+            if (!input.checked) state.triggers = state.triggers.filter((t) => t.book !== name);
             await saveState();
+            worldIndex = []; indexBooksKey = '';
+            refreshInjection();
+            renderPanel();
+            // 选书且接管开着：自动建索引（含打标签）；接管关只存选择不花钱
+            if (state.takeoverEnabled && state.worldBooks.length) buildIndexOnly();
         });
     });
 }
@@ -927,7 +1485,15 @@ function fillSettingsForm() {
     $('#stml_api_key').value = settings.apiKey;
     $('#stml_model').value = settings.model;
     $('#stml_auto').checked = settings.autoEnabled;
-    $('#stml_interval').value = settings.interval;
+    document.querySelectorAll('input[name="stml_interval_choice"]').forEach((r) => {
+        r.checked = r.value === settings.intervalChoice;
+    });
+    $('#stml_interval_custom').value = settings.intervalRounds;
+    $('#stml_interval_custom').disabled = settings.intervalChoice !== 'custom';
+    document.querySelectorAll('input[name="stml_pipeline_mode"]').forEach((r) => {
+        r.checked = r.value === settings.pipelineMode;
+    });
+    $('#stml_constant_weight').value = settings.constantWeight;
     $('#stml_inject').checked = settings.injectEnabled;
     $('#stml_depth').value = settings.injectDepth;
     $('#stml_hide').checked = settings.hideEnabled;
@@ -939,7 +1505,7 @@ function bindPanel() {
     const dlg = $('#stml_dialog');
     $('#stml_close').onclick = () => dlg.close();
     dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
-    dlg.addEventListener('close', stopStatusTimer); // 面板关了停秒表，不泄漏
+    dlg.addEventListener('close', stopStatusTimer);
 
     const bind = (id, key, parse = (v) => v, after) => {
         $(id).addEventListener('change', (e) => {
@@ -953,14 +1519,51 @@ function bindPanel() {
     bind('#stml_api_base', 'apiBase', (v) => v.trim());
     bind('#stml_api_key', 'apiKey', (v) => v.trim());
     bind('#stml_model', 'model', (v) => v.trim());
-    bind('#stml_auto', 'autoEnabled', Boolean, maybeAutoSummarize);
-    bind('#stml_interval', 'interval', (v) => Math.max(1, Number(v) || 10));
+    bind('#stml_auto', 'autoEnabled', Boolean);
     bind('#stml_inject', 'injectEnabled', Boolean, refreshInjection);
-    bind('#stml_depth', 'injectDepth', (v) => Math.max(0, Math.min(50, Number(v) || 0)), refreshInjection);
+    bind('#stml_depth', 'injectDepth', clampDepth, refreshInjection);
     bind('#stml_hide', 'hideEnabled', Boolean, async () => { applyHide(); await getContext()?.saveChat?.(); });
     bind('#stml_keep', 'hideKeepRecent', (v) => Math.max(0, Number(v) || 0), applyHide);
-    bind('#stml_guidance_depth', 'guidanceDepth', (v) => Math.max(0, Math.min(50, Number(v) || 0)), refreshInjection);
+    bind('#stml_guidance_depth', 'guidanceDepth', clampDepth, refreshInjection);
+    bind('#stml_constant_weight', 'constantWeight');
 
+    document.querySelectorAll('input[name="stml_interval_choice"]').forEach((r) => {
+        r.addEventListener('change', () => {
+            settings.intervalChoice = r.value;
+            if (r.value !== 'custom') settings.intervalRounds = Number(r.value);
+            else settings.intervalRounds = Math.max(1, Number($('#stml_interval_custom').value) || settings.intervalRounds);
+            $('#stml_interval_custom').disabled = r.value !== 'custom';
+            saveSettings();
+            renderPanel();
+        });
+    });
+    $('#stml_interval_custom').addEventListener('change', (e) => {
+        settings.intervalChoice = 'custom';
+        settings.intervalRounds = Math.max(1, Math.min(100, Number(e.target.value) || 2));
+        e.target.value = settings.intervalRounds;
+        saveSettings();
+        renderPanel();
+    });
+    document.querySelectorAll('input[name="stml_pipeline_mode"]').forEach((r) => {
+        r.addEventListener('change', () => {
+            settings.pipelineMode = r.value;
+            saveSettings();
+            renderPanel();
+        });
+    });
+
+    $('#stml_takeover').addEventListener('change', async (e) => {
+        const st = getState();
+        if (!st) return;
+        st.takeoverEnabled = e.target.checked;
+        await saveState();
+        refreshInjection(); // 关 = 立刻撤下触发与指导注入，只剩档案
+        renderPanel();
+        if (st.takeoverEnabled) {
+            if (st.worldBooks.length) buildIndexOnly();
+            else toast('info', '接管已开启：再勾选要接管的世界书，就会自动建索引');
+        }
+    });
     $('#stml_world_refresh').onclick = () => renderWorldList();
     $('#stml_world_add').onclick = async () => {
         const name = $('#stml_world_manual').value.trim();
@@ -969,34 +1572,15 @@ function bindPanel() {
         st.worldBooks = [...new Set([...st.worldBooks, name])];
         $('#stml_world_manual').value = '';
         await saveState();
+        worldIndex = []; indexBooksKey = '';
         renderWorldList();
-    };
-    $('#stml_parse_world').onclick = () => { if (parsingWorld) parseCtrl?.abort(); else parseWorldBooks(); };
-    $('#stml_save_digest').onclick = async () => {
-        const st = getState();
-        if (!st) return;
-        st.worldDigest = $('#stml_digest').value.trim();
-        await saveState();
-        toast('success', '提要已保存');
-    };
-    $('#stml_clear_digest').onclick = async () => {
-        if (!confirm('清空本聊天的世界书提要？世界书本身不受影响。')) return;
-        const st = getState();
-        if (!st) return;
-        st.worldDigest = '';
-        await saveState();
         renderPanel();
-        toast('success', '提要已清空');
+        if (st.takeoverEnabled) buildIndexOnly();
     };
-    $('#stml_guidance_on').addEventListener('change', async (e) => {
-        const st = getState();
-        if (!st) return;
-        st.guidanceEnabled = e.target.checked;
-        await saveState();
-        refreshInjection();
-        if (st.guidanceEnabled && !st.guidance.trim()) toast('info', '指导已启用：点「生成指导」，或等下次总结后自动生成');
-    });
-    $('#stml_gen_guidance').onclick = () => { if (generatingGuidance) guidanceCtrl?.abort(); else generateGuidance(); };
+    $('#stml_rebuild_index').onclick = () => {
+        if (indexBuilding) indexCtrl?.abort();
+        else buildIndexOnly({ manual: true });
+    };
     $('#stml_save_guidance').onclick = async () => {
         const st = getState();
         if (!st) return;
@@ -1012,10 +1596,13 @@ function bindPanel() {
         await saveState();
         refreshInjection();
         renderPanel();
-        toast('success', '指导已删除，不再注入（下次总结或手动生成会产生新的）');
+        toast('success', '指导已删除，本轮不再注入（下次流水线会重新生成）');
     };
 
-    $('#stml_summarize').onclick = () => { if (summarizing) summarizeCtrl?.abort(); else summarize({ manual: true }); };
+    $('#stml_run_pipeline').onclick = () => {
+        if (pipelineRunning) pipelineCtrl?.abort();
+        else runPipeline({ manual: true });
+    };
     $('#stml_save_archive').onclick = async () => {
         const st = getState();
         if (!st) return;
@@ -1026,7 +1613,7 @@ function bindPanel() {
         toast('success', '档案已保存');
     };
     $('#stml_clear').onclick = async () => {
-        if (!confirm('清空本聊天的档案和总结进度？聊天记录本身不受影响。')) return;
+        if (!confirm('清空本聊天的档案、总结进度和指导？选书、接管开关、索引标签和本轮触发保留，聊天记录本身不受影响。')) return;
         const ctx = getContext();
         if (ctx?.chatMetadata) {
             const old = getState();
@@ -1034,6 +1621,8 @@ function bindPanel() {
                 archive: '', summarizedUpTo: -1, fingerprints: [], updatedAt: 0,
                 worldBooks: old?.worldBooks || [], worldDigest: old?.worldDigest || '',
                 guidance: '', guidanceEnabled: old?.guidanceEnabled || false,
+                takeoverEnabled: old?.takeoverEnabled || false,
+                triggers: old?.triggers || [], tagCache: old?.tagCache || {}, roundsSinceRun: 0,
             };
         }
         applyHide();
@@ -1055,7 +1644,7 @@ function bindPanel() {
         }
         warnedHistory = false;
         renderPanel();
-        toast('info', '进度已重置到变动点前，档案保留，点「立即总结」重新合并');
+        toast('info', '进度已重置到变动点前，档案保留，点「立即运行流水线」重新合并');
     };
     $('#stml_export').onclick = () => {
         const st = getState();
@@ -1120,9 +1709,10 @@ function openPanel() {
     fillSettingsForm();
     renderPanel();
     renderWorldList();
+    ensureLocalIndexQuiet();
     const dlg = $('#stml_dialog');
     if (!dlg.open) dlg.showModal();
-    ensureStatusTimer(); // 有任务在跑时恢复秒数更新
+    ensureStatusTimer();
 }
 
 function mountLauncher() {
@@ -1159,12 +1749,20 @@ function onEvents(names, handler) {
 function init() {
     loadSettings();
     mountLauncher();
-    // 菜单可能晚于扩展加载出现，补挂一次
-    setTimeout(mountLauncher, 2000);
+    setTimeout(mountLauncher, 2000); // 菜单可能晚于扩展加载出现，补挂一次
     refreshInjection();
-    onEvents(['MESSAGE_RECEIVED'], () => { refreshInjection(); maybeAutoSummarize(); });
+    ensureLocalIndexQuiet();
+    onEvents(['MESSAGE_RECEIVED'], onAiReply);
     onEvents(['GENERATION_STARTED', 'MESSAGE_SENT'], refreshInjection);
-    onEvents(['CHAT_CHANGED'], () => { warnedHistory = false; refreshInjection(); applyHide(); renderPanel(); renderWorldList(); });
+    onEvents(['CHAT_CHANGED'], () => {
+        warnedHistory = false;
+        worldIndex = []; indexBooksKey = ''; indexListSignature = '';
+        refreshInjection();
+        applyHide();
+        renderPanel();
+        renderWorldList();
+        ensureLocalIndexQuiet();
+    });
     onEvents(['MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED'], () => { renderPanel(); });
     console.log('[st-memory-lite] 已加载');
 }
