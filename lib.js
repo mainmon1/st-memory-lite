@@ -1,10 +1,10 @@
 /**
- * ST Memory Lite 纯逻辑 + API 客户端 + 面板模板（1.4.2）
+ * ST Memory Lite 纯逻辑 + API 客户端 + 面板模板（1.4.3）
  * 从 index.js 拆出：单文件过大 GitHub 推不上去。index.js 只留宿主接触面/UI/流水线。
  */
 
 export const EXT_ID = 'st-memory-lite';
-export const VERSION = '1.4.2';
+export const VERSION = '1.4.3';
 export const META_KEY = 'st_memory_lite';
 export const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
@@ -41,7 +41,8 @@ summaryChunkChars: 12000, // 单段总结总输入上限（字）：模型吃得
 learnedChunkLimits: {}, // 按模型名记上次成功档位，下次直接用该档不再先撞 400
 apiProfiles: [], // 多方案：[{name,apiBase,apiKey,model}]，Key 只存本地 settings，不进导出档案
 activeProfileName: '', // 当前方案名
-scrollTopEnabled: true, // 右下角「回本轮回复顶部」悬浮钮
+scrollTopEnabled: true, // 「回本轮回复顶部」悬浮钮（默认右下角，可拖动）
+scrollTopPos: null, // 拖动后位置 {x,y} 0-1 比例（相对可移动范围），null=默认右下角
 };
 
 
@@ -92,6 +93,48 @@ if (m && !m.is_user && !m.is_system) return i;
 return -1;
 }
 
+/* ---------------- 回顶按钮拖动位置（纯逻辑） ---------------- */
+
+export const SCROLL_TOP_SIZE = 46;
+export const SCROLL_TOP_DRAG_THRESHOLD = 8; // 移动超过 8px 算拖动，不触发回顶
+
+/** 清洗拖动位置：{x,y} 均为有限数才保留，钳到 0-1；否则 null（默认位置）。 */
+export function sanitizeScrollTopPos(pos) {
+if (!pos || typeof pos !== 'object') return null;
+const x = Number(pos.x); const y = Number(pos.y);
+if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+const clamp01 = (v) => Math.min(1, Math.max(0, v));
+return { x: clamp01(x), y: clamp01(y) };
+}
+
+/** 像素坐标钳制在视口内（按钮不超出屏幕）。 */
+export function clampScrollTopPx(x, y, viewportW, viewportH, size = SCROLL_TOP_SIZE) {
+const maxX = Math.max(0, (Number(viewportW) || 0) - size);
+const maxY = Math.max(0, (Number(viewportH) || 0) - size);
+return {
+x: Math.min(maxX, Math.max(0, Number(x) || 0)),
+y: Math.min(maxY, Math.max(0, Number(y) || 0)),
+};
+}
+
+/** 比例位置 → 像素（按可移动范围换算，窗口变化后仍在视口内）。 */
+export function scrollTopPosToPx(pos, viewportW, viewportH, size = SCROLL_TOP_SIZE) {
+const p = sanitizeScrollTopPos(pos) || { x: 1, y: 1 };
+return clampScrollTopPx(p.x * Math.max(0, viewportW - size), p.y * Math.max(0, viewportH - size), viewportW, viewportH, size);
+}
+
+/** 像素 → 比例位置（存 settings，换窗口尺寸按比例还原）。 */
+export function scrollTopPxToPos(x, y, viewportW, viewportH, size = SCROLL_TOP_SIZE) {
+const px = clampScrollTopPx(x, y, viewportW, viewportH, size);
+const rangeX = Math.max(0, viewportW - size); const rangeY = Math.max(0, viewportH - size);
+return { x: rangeX ? px.x / rangeX : 0, y: rangeY ? px.y / rangeY : 0 };
+}
+
+/** 是否算拖动（与点击区分）。 */
+export function isScrollTopDrag(dx, dy, threshold = SCROLL_TOP_DRAG_THRESHOLD) {
+return Math.hypot(Number(dx) || 0, Number(dy) || 0) > threshold;
+}
+
 /**
 * 设置迁移：旧版 interval 是「每几楼」。旧值 1–3 直接当轮数；
 * 旧值 >3（如默认 10 楼）不硬换算成轮数（会突然变得很少跑或很费），重置为 2 轮。
@@ -123,6 +166,7 @@ s.activeProfileName = '默认方案';
 }
 if (s.activeProfileName && !s.apiProfiles.some((p) => p.name === s.activeProfileName)) s.activeProfileName = '';
 s.scrollTopEnabled = s.scrollTopEnabled !== false;
+s.scrollTopPos = sanitizeScrollTopPos(s.scrollTopPos);
 return s;
 }
 
@@ -1202,7 +1246,8 @@ export function buildPanelHtml(version) {
       </fieldset>
       <fieldset><legend>流水线设置</legend>
         <label class="stml_check"><input id="stml_auto" type="checkbox">自动运行流水线</label>
-        <label class="stml_check"><input id="stml_scroll_top_toggle" type="checkbox">显示「回本轮回复顶部」悬浮钮（右下角）</label>
+        <label class="stml_check"><input id="stml_scroll_top_toggle" type="checkbox">显示「回本轮回复顶部」悬浮钮（可拖动，点一下回本轮回复顶部）</label>
+        <div class="stml_row"><button id="stml_scroll_top_reset" type="button">重置按钮位置</button></div>
         <div class="stml_radio_row">每几轮运行一次：
           <label><input type="radio" name="stml_interval_choice" value="1">1轮</label>
           <label><input type="radio" name="stml_interval_choice" value="2">2轮</label>
