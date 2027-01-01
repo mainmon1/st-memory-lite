@@ -1,10 +1,10 @@
 /**
- * ST Memory Lite 纯逻辑 + API 客户端 + 面板模板（1.4.1）
+ * ST Memory Lite 纯逻辑 + API 客户端 + 面板模板（1.4.2）
  * 从 index.js 拆出：单文件过大 GitHub 推不上去。index.js 只留宿主接触面/UI/流水线。
  */
 
 export const EXT_ID = 'st-memory-lite';
-export const VERSION = '1.4.1';
+export const VERSION = '1.4.2';
 export const META_KEY = 'st_memory_lite';
 export const HIDE_MARKER = '__st_memory_lite_hidden';
 export const HEADINGS = ['【当前剧情】', '【关键事件链】', '【人物关系】', '【内心状态】', '【心理变化及原因】', '【未决事项】'];
@@ -1004,7 +1004,17 @@ return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 /** 上次失败常驻状态行（toast 可能被错过）：直到下次成功才清除。 */
 export function formatLastFailure(failure) {
 if (!failure?.message) return '';
+if (failure.partial) return `上次${failure.label || '操作'}部分成功（${formatClock(failure.at)}）：${failure.message}`;
 return `上次${failure.label || '操作'}失败（${formatClock(failure.at)}）：${failure.message}`;
+}
+
+/** 分步报告：成功步与失败步分开说；有成功有失败=部分成功，绝不整条报失败。 */
+export function composePipelineReport({ done = [], warnings = [] } = {}) {
+const ok = done.filter(Boolean);
+const bad = warnings.filter(Boolean);
+if (!bad.length) return { level: 'success', partial: false, text: '流水线完成：' + (ok.join('，') || '已刷新') };
+if (ok.length) return { level: 'warning', partial: true, text: `部分成功：${ok.join('，')}；${bad.join('；')}` };
+return { level: 'error', partial: false, text: '流水线失败：' + bad.join('；') };
 }
 
 
