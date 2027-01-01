@@ -1,5 +1,5 @@
 /**
-* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.4.0）
+* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.4.1）
 * 后台流水线：AI 回复后按轮次自动运行，做三件事——总结档案、
 * 从接管的世界书索引里选本轮触发条目（强/中/弱）、生成剧情指导。
 * 全部走单独配置的便宜模型；未配置时绝不使用当前聊天模型。
@@ -10,7 +10,7 @@ import {
     apiReady as libApiReady, apiFetch as libApiFetch, callModelRaw as libCallModelRaw,
     callModel as libCallModel, callChecked as libCallChecked, callSummaryChecked as libCallSummaryChecked,
     buildPanelHtml,
-} from './lib.js?v=1.4.0';
+} from './lib.js?v=1.4.1';
 
 /* API 客户端在 lib.js，这里绑当前 settings 保持原调用方式 */
 const apiReady = () => libApiReady(settings);
@@ -1311,6 +1311,7 @@ function openPanel() {
         document.body.insertAdjacentHTML('beforeend', panelHtml());
         bindPanel();
     }
+    mountScrollTopButton();
     fillSettingsForm();
     renderPanel();
     renderWorldList();
@@ -1347,7 +1348,26 @@ function scrollToLastAiReply() {
     if (box) box.scrollTop = 0; // 兜底：滚到聊天容器顶部
 }
 
+function applyScrollTopStyle(btn) {
+    // 内联 !important：主题或缓存的旧 style.css 都盖不掉，真机看不见多半栽在这
+    const s = btn.style;
+    const set = (k, v) => s.setProperty(k, v, 'important');
+    set('position', 'fixed'); set('right', '12px');
+    // 不能用 bottom：酒馆主题给 html 加了 transform 且高度为 0，fixed 的包含块变成 html，
+    // bottom:170px 会把按钮算到视口上方（真机看不见的真凶）。改用 top 按视口高定位。
+    set('bottom', 'auto');
+    set('top', CSS.supports?.('top', 'calc(100dvh - 216px)') ? 'calc(100dvh - 216px)' : 'calc(100vh - 216px)');
+    set('z-index', '99998'); set('width', '46px'); set('height', '46px');
+    set('border-radius', '50%'); set('border', '2px solid rgba(255,255,255,.85)');
+    set('background', 'rgba(20,20,32,.92)'); set('color', '#fff');
+    set('font-size', '22px'); set('line-height', '1'); set('cursor', 'pointer');
+    set('opacity', '1'); set('visibility', 'visible'); set('pointer-events', 'auto');
+    set('align-items', 'center'); set('justify-content', 'center');
+    set('box-shadow', '0 2px 10px rgba(0,0,0,.45)'); set('padding', '0'); set('margin', '0');
+}
+
 function mountScrollTopButton() {
+    if (!document.body) return;
     let btn = $('#stml_scroll_top');
     if (!btn) {
         btn = document.createElement('button');
@@ -1358,8 +1378,36 @@ function mountScrollTopButton() {
         btn.setAttribute('aria-label', '回到本轮回复顶部');
         btn.addEventListener('click', scrollToLastAiReply);
         document.body.append(btn);
+    } else if (btn.parentElement !== document.body) {
+        document.body.append(btn); // 被主题/布局挪走过就搬回 body 末尾
     }
-    btn.hidden = settings.scrollTopEnabled === false;
+    const on = settings.scrollTopEnabled !== false; // 旧设置没这个字段 = 开
+    btn.hidden = !on;
+    applyScrollTopStyle(btn);
+    btn.style.setProperty('display', on ? 'flex' : 'none', 'important');
+    if (on) {
+        // 自检可见性：不在视口内或被盖成透明就重刷样式并搬到 body 末尾
+        requestAnimationFrame(() => {
+            if (settings.scrollTopEnabled === false || !btn.isConnected) return;
+            const r = btn.getBoundingClientRect();
+            const cs = getComputedStyle(btn);
+            const visible = r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0
+                && r.left < innerWidth && r.top < innerHeight
+                && cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0;
+            if (!visible) {
+                console.warn('[st-memory-lite] 回顶按钮自检不可见，已重刷样式', { rect: r.toJSON?.(), display: cs.display, visibility: cs.visibility, opacity: cs.opacity });
+                document.body.append(btn);
+                btn.hidden = false;
+                applyScrollTopStyle(btn);
+                btn.style.setProperty('display', 'flex', 'important');
+                // 还不在视口内就按当前视口高写死 top（地址栏伸缩后下次重挂会再校正）
+                const r2 = btn.getBoundingClientRect();
+                if (r2.top < 0 || r2.bottom > innerHeight) {
+                    btn.style.setProperty('top', Math.max(8, innerHeight - 216) + 'px', 'important');
+                }
+            }
+        });
+    }
 }
 
 function mountLauncher() {
@@ -1398,12 +1446,15 @@ function init() {
     mountLauncher();
     mountScrollTopButton();
     setTimeout(mountLauncher, 2000); // 菜单可能晚于扩展加载出现，补挂一次
+    // 按钮只在 init 挂一次的话，body 被重建/主题晚加载就没了；延迟补挂几次
+    for (const ms of [500, 2000, 5000]) setTimeout(mountScrollTopButton, ms);
     refreshInjection();
     ensureLocalIndexQuiet();
     if (getState()?.floorSummaries?.length) syncFloorBook();
-    onEvents(['MESSAGE_RECEIVED'], onAiReply);
+    onEvents(['MESSAGE_RECEIVED'], () => { mountScrollTopButton(); onAiReply(); });
     onEvents(['GENERATION_STARTED', 'MESSAGE_SENT'], refreshInjection);
     onEvents(['CHAT_CHANGED'], () => {
+        mountScrollTopButton();
         warnedHistory = false;
         worldIndex = []; indexBooksKey = ''; indexListSignature = ''; floorListSignature = '';
         refreshInjection();
