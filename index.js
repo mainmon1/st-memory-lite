@@ -1,16 +1,16 @@
 /**
-* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.4.2）
+* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.4.3）
 * 后台流水线：AI 回复后按轮次自动运行，做三件事——总结档案、
 * 从接管的世界书索引里选本轮触发条目（强/中/弱）、生成剧情指导。
 * 全部走单独配置的便宜模型；未配置时绝不使用当前聊天模型。
 */
 
 import {
-    EXT_ID, META_KEY, HIDE_MARKER, GUIDANCE_KEY, FLOOR_KEYS, TRIGGER_KEYS, TAG_THRESHOLD, WEIGHTS, WEIGHT_LABEL, DEFAULT_SETTINGS, migrateSettings, validateArchive, normalizeArchive, stripFences, fingerprint, clampChunkChars, clampFloorInjectChars, effectiveChunkLimit, isTokenLimitError, nextAdaptiveChars, chunkCharsForBudget, selectIncremental, pendingCount, recentCleanText, findHistoryChange, buildPrompt, sanitizeFloorSummaries, appendFloorSummaries, formatFloorLine, buildFloorInjection, floorBookNameFor, buildFloorBookEntries, buildWorldIndex, formatCatalog, chunkBlocks, formatTagBlocks, buildTagPrompt, parseTagLines, parseSelectionOutput, parseCombinedOutput, applyConstantTriggers, enrichTriggers, resolveTriggers, buildTriggerInjection, buildGuidanceInjection, buildSelectionPrompt, buildCombinedPrompt, extractContent, parseModels, buildModelOptions, modelSelectWarning, isInCooldown, shouldRunPipeline, shouldContinueBacklog, describeApiError, formatStageText, formatSummaryStage, formatLastFailure, composePipelineReport, isCountable, VERSION, sanitizeApiProfiles, upsertApiProfile, deleteApiProfile, applyApiProfile, lastAiReplyIndex,
+    EXT_ID, META_KEY, HIDE_MARKER, GUIDANCE_KEY, FLOOR_KEYS, TRIGGER_KEYS, TAG_THRESHOLD, WEIGHTS, WEIGHT_LABEL, DEFAULT_SETTINGS, migrateSettings, validateArchive, normalizeArchive, stripFences, fingerprint, clampChunkChars, clampFloorInjectChars, effectiveChunkLimit, isTokenLimitError, nextAdaptiveChars, chunkCharsForBudget, selectIncremental, pendingCount, recentCleanText, findHistoryChange, buildPrompt, sanitizeFloorSummaries, appendFloorSummaries, formatFloorLine, buildFloorInjection, floorBookNameFor, buildFloorBookEntries, buildWorldIndex, formatCatalog, chunkBlocks, formatTagBlocks, buildTagPrompt, parseTagLines, parseSelectionOutput, parseCombinedOutput, applyConstantTriggers, enrichTriggers, resolveTriggers, buildTriggerInjection, buildGuidanceInjection, buildSelectionPrompt, buildCombinedPrompt, extractContent, parseModels, buildModelOptions, modelSelectWarning, isInCooldown, shouldRunPipeline, shouldContinueBacklog, describeApiError, formatStageText, formatSummaryStage, formatLastFailure, composePipelineReport, isCountable, VERSION, sanitizeApiProfiles, upsertApiProfile, deleteApiProfile, applyApiProfile, lastAiReplyIndex, sanitizeScrollTopPos, clampScrollTopPx, scrollTopPosToPx, scrollTopPxToPos, isScrollTopDrag, SCROLL_TOP_SIZE,
     apiReady as libApiReady, apiFetch as libApiFetch, callModelRaw as libCallModelRaw,
     callModel as libCallModel, callChecked as libCallChecked, callSummaryChecked as libCallSummaryChecked,
     buildPanelHtml,
-} from './lib.js?v=1.4.2';
+} from './lib.js?v=1.4.3';
 
 /* API 客户端在 lib.js，这里绑当前 settings 保持原调用方式 */
 const apiReady = () => libApiReady(settings);
@@ -1067,6 +1067,12 @@ function bindPanel() {
     };
     bind('#stml_auto', 'autoEnabled', Boolean);
     bind('#stml_scroll_top_toggle', 'scrollTopEnabled', Boolean, mountScrollTopButton);
+    $('#stml_scroll_top_reset').onclick = () => {
+        settings.scrollTopPos = null;
+        saveSettings();
+        mountScrollTopButton();
+        toast('success', '回顶按钮位置已重置');
+    };
     bind('#stml_inject', 'injectEnabled', Boolean, refreshInjection);
     bind('#stml_depth', 'injectDepth', clampDepth, refreshInjection);
     bind('#stml_hide', 'hideEnabled', Boolean, async () => { applyHide(); await getContext()?.saveChat?.(); });
@@ -1364,11 +1370,20 @@ function applyScrollTopStyle(btn) {
     // 内联 !important：主题或缓存的旧 style.css 都盖不掉，真机看不见多半栽在这
     const s = btn.style;
     const set = (k, v) => s.setProperty(k, v, 'important');
-    set('position', 'fixed'); set('right', '12px');
+    set('position', 'fixed');
     // 不能用 bottom：酒馆主题给 html 加了 transform 且高度为 0，fixed 的包含块变成 html，
     // bottom:170px 会把按钮算到视口上方（真机看不见的真凶）。改用 top 按视口高定位。
     set('bottom', 'auto');
-    set('top', CSS.supports?.('top', 'calc(100dvh - 216px)') ? 'calc(100dvh - 216px)' : 'calc(100vh - 216px)');
+    const pos = sanitizeScrollTopPos(settings.scrollTopPos);
+    if (pos) {
+        // 拖动过：按比例还原像素并钳制在视口内（窗口变化也不出屏）
+        const px = scrollTopPosToPx(pos, innerWidth, innerHeight, SCROLL_TOP_SIZE);
+        set('left', px.x + 'px'); set('right', 'auto'); set('top', px.y + 'px');
+    } else {
+        set('left', 'auto'); set('right', '12px');
+        set('top', CSS.supports?.('top', 'calc(100dvh - 216px)') ? 'calc(100dvh - 216px)' : 'calc(100vh - 216px)');
+    }
+    set('touch-action', 'none'); set('user-select', 'none'); set('-webkit-user-select', 'none');
     set('z-index', '99998'); set('width', '46px'); set('height', '46px');
     set('border-radius', '50%'); set('border', '2px solid rgba(255,255,255,.85)');
     set('background', 'rgba(20,20,32,.92)'); set('color', '#fff');
@@ -1376,6 +1391,44 @@ function applyScrollTopStyle(btn) {
     set('opacity', '1'); set('visibility', 'visible'); set('pointer-events', 'auto');
     set('align-items', 'center'); set('justify-content', 'center');
     set('box-shadow', '0 2px 10px rgba(0,0,0,.45)'); set('padding', '0'); set('margin', '0');
+}
+
+function bindScrollTopDrag(btn) {
+    let drag = null; // {id,startX,startY,left,top,moved}
+    let suppressClick = false;
+    btn.addEventListener('click', () => {
+        if (suppressClick) { suppressClick = false; return; } // 拖动松手不触发回顶
+        scrollToLastAiReply();
+    });
+    btn.addEventListener('pointerdown', (e) => {
+        if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button !== 0)) return;
+        const r = btn.getBoundingClientRect();
+        drag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, left: r.left, top: r.top, moved: false };
+        try { btn.setPointerCapture(e.pointerId); } catch { /* 老浏览器无捕获也能拖 */ }
+    });
+    btn.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const dx = e.clientX - drag.startX; const dy = e.clientY - drag.startY;
+        if (!drag.moved && !isScrollTopDrag(dx, dy)) return; // 8px 内算点击抖动
+        drag.moved = true;
+        e.preventDefault();
+        const px = clampScrollTopPx(drag.left + dx, drag.top + dy, innerWidth, innerHeight, SCROLL_TOP_SIZE);
+        btn.style.setProperty('left', px.x + 'px', 'important');
+        btn.style.setProperty('right', 'auto', 'important');
+        btn.style.setProperty('top', px.y + 'px', 'important');
+    });
+    const finish = (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const moved = drag.moved; drag = null;
+        if (!moved) return;
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 350);
+        const r = btn.getBoundingClientRect();
+        settings.scrollTopPos = scrollTopPxToPos(r.left, r.top, innerWidth, innerHeight, SCROLL_TOP_SIZE);
+        saveSettings();
+    };
+    btn.addEventListener('pointerup', finish);
+    btn.addEventListener('pointercancel', finish);
 }
 
 function mountScrollTopButton() {
@@ -1388,7 +1441,8 @@ function mountScrollTopButton() {
         btn.textContent = '↑';
         btn.title = '回到本轮回复顶部';
         btn.setAttribute('aria-label', '回到本轮回复顶部');
-        btn.addEventListener('click', scrollToLastAiReply);
+        btn.title = '回到本轮回复顶部（可拖动）';
+        bindScrollTopDrag(btn);
         document.body.append(btn);
     } else if (btn.parentElement !== document.body) {
         document.body.append(btn); // 被主题/布局挪走过就搬回 body 末尾
@@ -1414,7 +1468,7 @@ function mountScrollTopButton() {
                 btn.style.setProperty('display', 'flex', 'important');
                 // 还不在视口内就按当前视口高写死 top（地址栏伸缩后下次重挂会再校正）
                 const r2 = btn.getBoundingClientRect();
-                if (r2.top < 0 || r2.bottom > innerHeight) {
+                if (!sanitizeScrollTopPos(settings.scrollTopPos) && (r2.top < 0 || r2.bottom > innerHeight)) {
                     btn.style.setProperty('top', Math.max(8, innerHeight - 216) + 'px', 'important');
                 }
             }
@@ -1460,6 +1514,7 @@ function init() {
     setTimeout(mountLauncher, 2000); // 菜单可能晚于扩展加载出现，补挂一次
     // 按钮只在 init 挂一次的话，body 被重建/主题晚加载就没了；延迟补挂几次
     for (const ms of [500, 2000, 5000]) setTimeout(mountScrollTopButton, ms);
+    addEventListener('resize', mountScrollTopButton); // 窗口变化把按钮钳回视口内
     refreshInjection();
     ensureLocalIndexQuiet();
     if (getState()?.floorSummaries?.length) syncFloorBook();
