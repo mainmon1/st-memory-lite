@@ -48,10 +48,11 @@
 #stml_profile_name { flex: 1; min-width: 140px; padding: 7px; border-radius: 6px; box-sizing: border-box; }
 #stml_profile_select { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px; border-radius: 6px; }
 #stml_scroll_top {
-    position: fixed; right: 12px; bottom: 150px; z-index: 9998;
-    width: 40px; height: 40px; border-radius: 50%; border: 1px solid rgba(128,128,128,.4);
-    background: rgba(30,30,46,.55); color: #fff; font-size: 18px; line-height: 1;
-    cursor: pointer; opacity: .75; backdrop-filter: blur(2px);
+    position: fixed; right: 12px; top: calc(100dvh - 216px); z-index: 99998;
+    width: 46px; height: 46px; border-radius: 50%; border: 2px solid rgba(255,255,255,.85);
+    background: rgba(20,20,32,.92); color: #fff; font-size: 22px; line-height: 1;
+    cursor: pointer; opacity: 1; display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 2px 10px rgba(0,0,0,.45);
 }
-#stml_scroll_top:hover { opacity: 1; }
+
 #stml_scroll_top[hidden] { display: none; }
