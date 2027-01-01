@@ -1,16 +1,16 @@
 /**
-* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.4.1）
+* ST Memory Lite — 轻量剧情档案 + 动态世界书触发（1.4.2）
 * 后台流水线：AI 回复后按轮次自动运行，做三件事——总结档案、
 * 从接管的世界书索引里选本轮触发条目（强/中/弱）、生成剧情指导。
 * 全部走单独配置的便宜模型；未配置时绝不使用当前聊天模型。
 */
 
 import {
-    EXT_ID, META_KEY, HIDE_MARKER, GUIDANCE_KEY, FLOOR_KEYS, TRIGGER_KEYS, TAG_THRESHOLD, WEIGHTS, WEIGHT_LABEL, DEFAULT_SETTINGS, migrateSettings, validateArchive, normalizeArchive, stripFences, fingerprint, clampChunkChars, clampFloorInjectChars, effectiveChunkLimit, isTokenLimitError, nextAdaptiveChars, chunkCharsForBudget, selectIncremental, pendingCount, recentCleanText, findHistoryChange, buildPrompt, sanitizeFloorSummaries, appendFloorSummaries, formatFloorLine, buildFloorInjection, floorBookNameFor, buildFloorBookEntries, buildWorldIndex, formatCatalog, chunkBlocks, formatTagBlocks, buildTagPrompt, parseTagLines, parseSelectionOutput, parseCombinedOutput, applyConstantTriggers, enrichTriggers, resolveTriggers, buildTriggerInjection, buildGuidanceInjection, buildSelectionPrompt, buildCombinedPrompt, extractContent, parseModels, buildModelOptions, modelSelectWarning, isInCooldown, shouldRunPipeline, shouldContinueBacklog, describeApiError, formatStageText, formatSummaryStage, formatLastFailure, isCountable, VERSION, sanitizeApiProfiles, upsertApiProfile, deleteApiProfile, applyApiProfile, lastAiReplyIndex,
+    EXT_ID, META_KEY, HIDE_MARKER, GUIDANCE_KEY, FLOOR_KEYS, TRIGGER_KEYS, TAG_THRESHOLD, WEIGHTS, WEIGHT_LABEL, DEFAULT_SETTINGS, migrateSettings, validateArchive, normalizeArchive, stripFences, fingerprint, clampChunkChars, clampFloorInjectChars, effectiveChunkLimit, isTokenLimitError, nextAdaptiveChars, chunkCharsForBudget, selectIncremental, pendingCount, recentCleanText, findHistoryChange, buildPrompt, sanitizeFloorSummaries, appendFloorSummaries, formatFloorLine, buildFloorInjection, floorBookNameFor, buildFloorBookEntries, buildWorldIndex, formatCatalog, chunkBlocks, formatTagBlocks, buildTagPrompt, parseTagLines, parseSelectionOutput, parseCombinedOutput, applyConstantTriggers, enrichTriggers, resolveTriggers, buildTriggerInjection, buildGuidanceInjection, buildSelectionPrompt, buildCombinedPrompt, extractContent, parseModels, buildModelOptions, modelSelectWarning, isInCooldown, shouldRunPipeline, shouldContinueBacklog, describeApiError, formatStageText, formatSummaryStage, formatLastFailure, composePipelineReport, isCountable, VERSION, sanitizeApiProfiles, upsertApiProfile, deleteApiProfile, applyApiProfile, lastAiReplyIndex,
     apiReady as libApiReady, apiFetch as libApiFetch, callModelRaw as libCallModelRaw,
     callModel as libCallModel, callChecked as libCallChecked, callSummaryChecked as libCallSummaryChecked,
     buildPanelHtml,
-} from './lib.js?v=1.4.1';
+} from './lib.js?v=1.4.2';
 
 /* API 客户端在 lib.js，这里绑当前 settings 保持原调用方式 */
 const apiReady = () => libApiReady(settings);
@@ -68,8 +68,8 @@ function clearActivity(kind) {
     if (!activities.size) stopStatusTimer();
     renderPanel();
 }
-function noteFailure(kind, label, message) {
-    lastFailure = { kind, label, message, at: Date.now() };
+function noteFailure(kind, label, message, partial = false) {
+    lastFailure = { kind, label, message, partial, at: Date.now() };
     renderPanel();
 }
 function clearFailure(kind) {
@@ -474,24 +474,21 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
                 index = r.index;
                 indexOk = index.length > 0;
                 if (!indexOk) {
-                    noteFailure('index', '建索引', '所选世界书没有可用条目（可能全被禁用或内容为空）');
+                    warnings.push('所选世界书没有可用条目，本轮只总结');
                 } else if (r.tagError) {
-                    noteFailure('index', '打标签', r.tagError + '（已降级用本地目录选条目）');
-                    failToast('index', 'warning', '打标签失败，已降级用本地目录选条目：' + r.tagError);
+warnings.push('打标签失败，已降级用本地目录选条目：' + r.tagError);
                 } else {
-                    clearFailure('index');
                     failToastAt.delete('index');
                 }
             } catch (e) {
                 if (isAbortError(e, ctrl)) throw e;
                 const msg = describeApiError(e);
-                noteFailure('index', '建索引', msg + '（本轮只总结，触发沿用上一轮）');
-                failToast('index', 'warning', '建索引失败，本轮只总结，触发沿用上一轮：' + msg);
+warnings.push('建索引失败，本轮只总结，触发沿用上一轮：' + msg);
             }
         }
         const doSelect = takeover && indexOk;
         const validIds = index.map((e) => e.id);
-        let partialWarning = '';
+        const warnings = [];
 
         if (doSelect && chunk.text && settings.pipelineMode === 'A') {
             // 模式 A：一次调用全干（总输入自适应降级）
@@ -524,9 +521,9 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
             archiveUpdated = true;
             const accepted = applySelection(st, parsed, index);
             if (!accepted.triggers || !accepted.guidance) {
-                partialWarning = '档案已更新，但' + (!accepted.triggers && !accepted.guidance
+                warnings.push('选条目/指导未完全合格：' + (!accepted.triggers && !accepted.guidance
                     ? '触发清单和指导都不合格，已沿用上一轮'
-                    : !accepted.triggers ? '触发清单无有效编号，已沿用上一轮触发' : '指导不合格，已沿用上一轮指导');
+                    : !accepted.triggers ? '触发清单无有效编号，已沿用上一轮触发' : '指导不合格，已沿用上一轮指导'));
             }
         } else {
             // 模式 B / 只总结 / 无新楼层只重选：先总结落盘，再选条目+指导
@@ -563,7 +560,7 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
                 refreshInjection();
                 applyHide();
             }
-            if (doSelect) {
+            if (doSelect) try {
                 setActivity('pipeline', '选条目+指导，等待模型返回');
                 const prompt = buildSelectionPrompt({
                     catalog: formatCatalog(index, st.tagCache),
@@ -579,15 +576,19 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
                 }
                 if (getContext()?.chatMetadata !== metaRef) return false;
                 if (!parsed.triggersOk && !parsed.guidanceOk) {
-                    // 沿用上一轮触发与指导；按失败处理，下轮回复再试
-                    throw new Error('选条目结果无有效编号且指导不合格，已沿用上一轮触发与指导');
+                    warnings.push('选条目失败：结果无有效编号且指导不合格，已沿用上一轮触发与指导');
+                } else {
+                    const accepted = applySelection(st, parsed, index);
+                    if (!accepted.triggers || !accepted.guidance) {
+                        warnings.push(!accepted.triggers
+                            ? '触发清单无有效编号，已沿用上一轮触发（指导已更新）'
+                            : '指导不合格，已沿用上一轮指导（触发已更新）');
+                    }
                 }
-                const accepted = applySelection(st, parsed, index);
-                if (!accepted.triggers || !accepted.guidance) {
-                    partialWarning = !accepted.triggers
-                        ? '触发清单无有效编号，已沿用上一轮触发（指导已更新）'
-                        : '指导不合格，已沿用上一轮指导（触发已更新）';
-                }
+            } catch (e) {
+                if (isAbortError(e, ctrl)) throw e;
+                // 选条目失败不拖累已成功的总结：降级沿用上一轮，分步报告
+                warnings.push('选条目失败，已沿用上一轮触发与指导：' + describeApiError(e));
             }
         }
 
@@ -606,28 +607,39 @@ async function runPipeline({ manual = false, continuation = false, segment = 1 }
         refreshInjection();
         applyHide();
         success = true;
-        if (archiveUpdated) await syncFloorBook();
-        clearFailure('pipeline');
-        failToastAt.delete('pipeline');
+        if (archiveUpdated && !(await syncFloorBook())) warnings.push('前置剧情世界书同步失败（档案已保存）');
         const parts = [];
-        if (archiveUpdated) parts.push(chunk.nextPartial ? `档案更新到第 ${chunk.nextPartial.index + 1} 楼（本楼分段中）` : `档案更新到第 ${chunk.lastIndex + 1} 楼`);
-        if (doSelect) parts.push(`本轮触发 ${resolveTriggers(index, st.triggers).length} 条`);
-        toast('success', '流水线完成：' + (parts.join('，') || '已刷新'));
-        if (partialWarning) {
-            noteFailure('pipeline', '流水线', partialWarning);
-            failToast('pipeline-partial', 'warning', partialWarning);
+        if (archiveUpdated) parts.push(chunk.nextPartial ? `总结成功，档案更新到第 ${chunk.nextPartial.index + 1} 楼（本楼分段中）` : `总结成功，档案更新到第 ${chunk.lastIndex + 1} 楼`);
+        if (doSelect && !warnings.some((w) => w.includes('选条目') || w.includes('触发'))) parts.push(`选条目成功，本轮触发 ${resolveTriggers(index, st.triggers).length} 条`);
+        const report = composePipelineReport({ done: parts, warnings });
+        if (report.partial) {
+            noteFailure('pipeline', '流水线', report.text.replace(/^部分成功：/, ''), true);
+            failToast('pipeline-partial', 'warning', report.text);
+        } else if (report.level === 'error') {
+            noteFailure('pipeline', '流水线', warnings.join('；'));
+            failToast('pipeline', 'error', report.text + '，下轮回复会自动再试');
+            return false;
+        } else {
+            lastFailure = null; // 任一步全成功清掉旧失败，不常驻误导
+            failToastAt.delete('pipeline');
+            failToastAt.delete('pipeline-partial');
+            toast('success', report.text);
         }
         return true;
     } catch (e) {
         if (isAbortError(e, ctrl)) {
-            const msg = archiveUpdated ? '已取消（档案已更新，触发与指导沿用上一轮）' : '已取消，档案和进度未改动';
-            noteFailure('pipeline', '流水线', msg);
+            const msg = archiveUpdated ? '已取消（总结已成功，档案已更新，触发与指导沿用上一轮）' : '已取消，档案和进度未改动';
+            noteFailure('pipeline', '流水线', msg, archiveUpdated);
             toast('info', '流水线' + msg);
         } else {
             const msg = describeApiError(e);
-            noteFailure('pipeline', '流水线', msg);
-            failToast('pipeline', 'error',
-                `流水线失败${archiveUpdated ? '（档案已更新）' : '，进度未推进'}，下轮回复会自动再试（也可手动点「立即运行流水线」）：` + msg);
+            if (archiveUpdated) {
+                noteFailure('pipeline', '流水线', `总结成功，档案已更新；后续步骤失败：${msg}`, true);
+                failToast('pipeline-partial', 'warning', `部分成功：总结成功，档案已更新；后续步骤失败：${msg}`);
+            } else {
+                noteFailure('pipeline', '流水线', msg);
+                failToast('pipeline', 'error', `流水线失败，进度未推进，下轮回复会自动再试（也可手动点「立即运行流水线」）：` + msg);
+            }
         }
         return false;
     } finally {
@@ -675,7 +687,7 @@ async function syncFloorBook({ quiet = true } = {}) {
     const ctx = getContext();
     const st = getState();
     if (!ctx || !st || floorBookSyncing) return false;
-    if (!settings.floorBookSyncEnabled) { refreshInjection(); return false; }
+    if (!settings.floorBookSyncEnabled) { refreshInjection(); return true; } // 关同步不是失败
     if (typeof ctx.saveWorldInfo !== 'function') {
         floorBookBindState = 'manual';
         if (!quiet) toast('warning', '当前酒馆版本没有 saveWorldInfo，无法同步世界书');
